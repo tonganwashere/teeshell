@@ -27,6 +27,10 @@ fn main() {
             continue;
         }
 
+        if program == "exit" {
+            return;
+        }
+
         match Command::new(program).status() {
             Ok(status) => println!("program finished: {status}"),
             Err(error) => eprintln!("could not start {program}: {error}"),
