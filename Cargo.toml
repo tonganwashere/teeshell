@@ -8,3 +8,6 @@ name = "teesh"
 path = "src/main.rs"
 
 [dependencies]
+
+[dev-dependencies]
+crossterm = "0.29"
