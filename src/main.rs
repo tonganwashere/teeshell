@@ -32,9 +32,21 @@ fn main() {
             return;
         }
 
+        if program == "cd" {
+            match words.next() {
+                Some(path) => {
+                    if let Err(error) = env::set_current_dir(path) {
+                        eprintln!("cd: {error}");
+                    }
+                }
+                None => eprintln!("cd: missing path"),
+            }
+            continue;
+        }
+
         match Command::new(program).args(words).status() {
-            Ok(status) => println!("program finished: {status}"),
-            Err(error) => eprintln!("could not start {program}: {error}"),
+            Ok(_) => {}
+            Err(error) => eprintln!("teesh: {program}: {error}"),
         }
     }
 }
