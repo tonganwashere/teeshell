@@ -22,16 +22,17 @@ fn main() {
             }
         }
 
-        let program = line.trim();
-        if program.is_empty() {
-            continue;
-        }
+        let mut words = line.split_whitespace();
+        let program = match words.next() {
+            Some(word) => word,
+            None => continue,
+        };
 
         if program == "exit" {
             return;
         }
 
-        match Command::new(program).status() {
+        match Command::new(program).args(words).status() {
             Ok(status) => println!("program finished: {status}"),
             Err(error) => eprintln!("could not start {program}: {error}"),
         }
