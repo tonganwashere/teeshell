@@ -1,7 +1,22 @@
+use std::env;
 use std::io::{self, Write};
+use std::panic;
 use std::process::Command;
 
+#[cfg(unix)]
+use nix::sys::signal::{SigHandler, Signal, signal};
+
 fn main() {
+    panic::set_hook(Box::new(|info| {
+        eprintln!("teesh: internal error: {info}");
+    }));
+
+    // ignore SIGINT, children reset this to default on exec
+    #[cfg(unix)]
+    unsafe {
+        let _ = signal(Signal::SIGINT, SigHandler::SigIgn);
+    }
+
     loop {
         print!("teesh> ");
         if let Err(error) = io::stdout().flush() {
