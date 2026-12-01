@@ -16,6 +16,20 @@ pub enum TokenKind {
     Or,
     Semi,
     Newline,
+    Redirect(RedirectKind),
+}
+
+/// kind of I/O redirection operator
+#[derive(Debug, PartialEq, Eq)]
+pub enum RedirectKind {
+    In,
+    Out,
+    Append,
+    Err,
+    ErrAppend,
+    All,
+    AllAppend,
+    ErrToOut,
 }
 
 /// split raw input into tokens
@@ -26,6 +40,8 @@ pub fn lex(input: &str) -> Vec<Token> {
     while let Some(ch) = next_char(input, pos) {
         let token = if is_space(ch) {
             read_space(input, pos)
+        } else if let Some(redir) = read_fd_redirect(input, pos) {
+            redir
         } else if let Some(op) = read_operator(input, pos) {
             op
         } else {
@@ -42,9 +58,31 @@ fn next_char(input: &str, pos: usize) -> Option<char> {
     input[pos..].chars().next()
 }
 
+// only valid at token start so words like foo2>out stay foo2 + >
+fn read_fd_redirect(input: &str, start: usize) -> Option<Token> {
+    let rest = &input[start..];
+
+    let (kind, len) = if rest.starts_with("2>&1") {
+        (RedirectKind::ErrToOut, 4)
+    } else if rest.starts_with("2>>") {
+        (RedirectKind::ErrAppend, 3)
+    } else if rest.starts_with("2>") {
+        (RedirectKind::Err, 2)
+    } else {
+        return None;
+    };
+
+    Some(Token {
+        kind: TokenKind::Redirect(kind),
+        start,
+        end: start + len,
+    })
+}
+
 fn read_operator(input: &str, start: usize) -> Option<Token> {
     let rest = &input[start..];
-    // check two-char operators before one-char prefixes like '|'
+
+    // check longer operators before shorter prefixes
     let (kind, len) = if rest.starts_with("&&") {
         (TokenKind::And, 2)
     } else if rest.starts_with("||") {
@@ -57,6 +95,16 @@ fn read_operator(input: &str, start: usize) -> Option<Token> {
         (TokenKind::Newline, 2)
     } else if rest.starts_with('\n') {
         (TokenKind::Newline, 1)
+    } else if rest.starts_with("&>>") {
+        (TokenKind::Redirect(RedirectKind::AllAppend), 3)
+    } else if rest.starts_with("&>") {
+        (TokenKind::Redirect(RedirectKind::All), 2)
+    } else if rest.starts_with(">>") {
+        (TokenKind::Redirect(RedirectKind::Append), 2)
+    } else if rest.starts_with('>') {
+        (TokenKind::Redirect(RedirectKind::Out), 1)
+    } else if rest.starts_with('<') {
+        (TokenKind::Redirect(RedirectKind::In), 1)
     } else {
         return None;
     };
@@ -70,12 +118,14 @@ fn read_operator(input: &str, start: usize) -> Option<Token> {
 
 fn read_space(input: &str, start: usize) -> Token {
     let mut pos = start;
+
     while let Some(ch) = next_char(input, pos) {
         if !is_space(ch) {
             break;
         }
         pos += ch.len_utf8();
     }
+
     Token {
         kind: TokenKind::Space,
         start,
@@ -85,12 +135,14 @@ fn read_space(input: &str, start: usize) -> Token {
 
 fn read_word(input: &str, start: usize) -> Token {
     let mut pos = start;
+
     while let Some(ch) = next_char(input, pos) {
         if is_space(ch) || read_operator(input, pos).is_some() {
             break;
         }
         pos += ch.len_utf8();
     }
+
     Token {
         kind: TokenKind::Word(String::from(&input[start..pos])),
         start,
@@ -105,6 +157,16 @@ fn is_space(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds(input: &str) -> Vec<TokenKind> {
+        let mut out = Vec::new();
+
+        for token in lex(input) {
+            out.push(token.kind);
+        }
+
+        out
+    }
 
     #[test]
     fn lexes_empty_input() {
@@ -143,14 +205,6 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::Word(String::from("café")));
         assert_eq!(&input[tokens[0].start..tokens[0].end], "café");
         assert_eq!(&input[tokens[2].start..tokens[2].end], "ok");
-    }
-
-    fn kinds(input: &str) -> Vec<TokenKind> {
-        let mut out = Vec::new();
-        for token in lex(input) {
-            out.push(token.kind);
-        }
-        out
     }
 
     #[test]
@@ -201,6 +255,68 @@ mod tests {
                     start: 3,
                     end: 5,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_redirections() {
+        assert_eq!(
+            kinds("< in > out >> app 2> err 2>> err2 &> all &>> all2 2>&1"),
+            vec![
+                TokenKind::Redirect(RedirectKind::In),
+                TokenKind::Space,
+                TokenKind::Word(String::from("in")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::Out),
+                TokenKind::Space,
+                TokenKind::Word(String::from("out")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::Append),
+                TokenKind::Space,
+                TokenKind::Word(String::from("app")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::Err),
+                TokenKind::Space,
+                TokenKind::Word(String::from("err")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::ErrAppend),
+                TokenKind::Space,
+                TokenKind::Word(String::from("err2")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::All),
+                TokenKind::Space,
+                TokenKind::Word(String::from("all")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::AllAppend),
+                TokenKind::Space,
+                TokenKind::Word(String::from("all2")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::ErrToOut),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_word_trailing_digit_separate_from_redirect() {
+        assert_eq!(
+            kinds("foo2>out"),
+            vec![
+                TokenKind::Word(String::from("foo2")),
+                TokenKind::Redirect(RedirectKind::Out),
+                TokenKind::Word(String::from("out")),
+            ]
+        );
+        assert_eq!(
+            kinds("echo 2 > out"),
+            vec![
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("2")),
+                TokenKind::Space,
+                TokenKind::Redirect(RedirectKind::Out),
+                TokenKind::Space,
+                TokenKind::Word(String::from("out")),
             ]
         );
     }
