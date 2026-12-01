@@ -1,0 +1,71 @@
+/// token scanned from shell input with byte range
+#[derive(Debug, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// kind of token found by the lexer
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Word(String),
+    Space,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_word_token() {
+        let token = Token {
+            kind: TokenKind::Word(String::from("echo")),
+            start: 0,
+            end: 4,
+        };
+
+        assert_eq!(token.start, 0);
+        assert_eq!(token.end, 4);
+        assert_eq!(token.kind, TokenKind::Word(String::from("echo")));
+    }
+
+    #[test]
+    fn lexes_empty_input() {
+        assert_eq!(lex(""), Vec::new());
+    }
+
+    #[test]
+    fn lexes_words_and_spaces() {
+        let tokens = lex("echo \t hi");
+        assert_eq!(
+            tokens,
+            vec![
+                Token {
+                    kind: TokenKind::Word(String::from("echo")),
+                    start: 0,
+                    end: 4,
+                },
+                Token {
+                    kind: TokenKind::Space,
+                    start: 4,
+                    end: 7,
+                },
+                Token {
+                    kind: TokenKind::Word(String::from("hi")),
+                    start: 7,
+                    end: 9,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tracks_utf8_byte_spans() {
+        let input = "café ok";
+        let tokens = lex(input);
+        assert_eq!(tokens[0].kind, TokenKind::Word(String::from("café")));
+        assert_eq!(&input[tokens[0].start..tokens[0].end], "café");
+        assert_eq!(&input[tokens[2].start..tokens[2].end], "ok");
+    }
+}
