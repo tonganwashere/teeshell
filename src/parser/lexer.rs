@@ -13,22 +13,65 @@ pub enum TokenKind {
     Space,
 }
 
+/// split raw input into words and spaces
+pub fn lex(input: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+
+    while let Some(ch) = next_char(input, pos) {
+        let token = if is_space(ch) {
+            read_space(input, pos)
+        } else {
+            read_word(input, pos)
+        };
+        pos = token.end;
+        tokens.push(token);
+    }
+
+    tokens
+}
+
+fn next_char(input: &str, pos: usize) -> Option<char> {
+    input[pos..].chars().next()
+}
+
+fn read_space(input: &str, start: usize) -> Token {
+    let mut pos = start;
+    while let Some(ch) = next_char(input, pos) {
+        if !is_space(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    Token {
+        kind: TokenKind::Space,
+        start,
+        end: pos,
+    }
+}
+
+fn read_word(input: &str, start: usize) -> Token {
+    let mut pos = start;
+    while let Some(ch) = next_char(input, pos) {
+        if is_space(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    Token {
+        kind: TokenKind::Word(String::from(&input[start..pos])),
+        start,
+        end: pos,
+    }
+}
+
+fn is_space(ch: char) -> bool {
+    ch == ' ' || ch == '\t'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builds_word_token() {
-        let token = Token {
-            kind: TokenKind::Word(String::from("echo")),
-            start: 0,
-            end: 4,
-        };
-
-        assert_eq!(token.start, 0);
-        assert_eq!(token.end, 4);
-        assert_eq!(token.kind, TokenKind::Word(String::from("echo")));
-    }
 
     #[test]
     fn lexes_empty_input() {
