@@ -33,8 +33,21 @@ pub enum RedirectKind {
     ErrToOut,
 }
 
+/// error returned when shell input cannot be tokenized
+#[derive(Debug, PartialEq, Eq)]
+pub struct LexError {
+    pub kind: LexErrorKind,
+    pub pos: usize,
+}
+
+/// kind of lexer error
+#[derive(Debug, PartialEq, Eq)]
+pub enum LexErrorKind {
+    TrailingBackslash,
+}
+
 /// split raw input into tokens
-pub fn lex(input: &str) -> Vec<Token> {
+pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
     let mut pos = 0;
 
@@ -48,13 +61,13 @@ pub fn lex(input: &str) -> Vec<Token> {
         } else if let Some(op) = read_operator(input, pos) {
             op
         } else {
-            read_word(input, pos)
+            read_word(input, pos)?
         };
         pos = token.end;
         tokens.push(token);
     }
 
-    tokens
+    Ok(tokens)
 }
 
 fn next_char(input: &str, pos: usize) -> Option<char> {
@@ -153,21 +166,44 @@ fn read_space(input: &str, start: usize) -> Token {
     }
 }
 
-fn read_word(input: &str, start: usize) -> Token {
+fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
     let mut pos = start;
+    let mut word = String::new();
 
     while let Some(ch) = next_char(input, pos) {
+        if ch == '\\' {
+            let slash_pos = pos;
+            pos += ch.len_utf8();
+
+            match next_char(input, pos) {
+                Some(escaped) => {
+                    word.push(escaped);
+                    pos += escaped.len_utf8();
+                }
+                None => {
+                    return Err(LexError {
+                        kind: LexErrorKind::TrailingBackslash,
+                        pos: slash_pos,
+                    });
+                }
+            }
+
+            continue;
+        }
+
         if is_space(ch) || read_operator(input, pos).is_some() {
             break;
         }
+
+        word.push(ch);
         pos += ch.len_utf8();
     }
 
-    Token {
-        kind: TokenKind::Word(String::from(&input[start..pos])),
+    Ok(Token {
+        kind: TokenKind::Word(word),
         start,
         end: pos,
-    }
+    })
 }
 
 fn is_space(ch: char) -> bool {
@@ -181,7 +217,7 @@ mod tests {
     fn kinds(input: &str) -> Vec<TokenKind> {
         let mut out = Vec::new();
 
-        for token in lex(input) {
+        for token in lex(input).expect("test input should lex cleanly") {
             out.push(token.kind);
         }
 
@@ -190,12 +226,12 @@ mod tests {
 
     #[test]
     fn lexes_empty_input() {
-        assert_eq!(lex(""), Vec::new());
+        assert_eq!(lex(""), Ok(Vec::new()));
     }
 
     #[test]
     fn lexes_words_and_spaces() {
-        let tokens = lex("echo \t hi");
+        let tokens = lex("echo \t hi").expect("test input should lex cleanly");
         assert_eq!(
             tokens,
             vec![
@@ -221,7 +257,7 @@ mod tests {
     #[test]
     fn tracks_utf8_byte_spans() {
         let input = "café ok";
-        let tokens = lex(input);
+        let tokens = lex(input).expect("test input should lex cleanly");
         assert_eq!(tokens[0].kind, TokenKind::Word(String::from("café")));
         assert_eq!(&input[tokens[0].start..tokens[0].end], "café");
         assert_eq!(&input[tokens[2].start..tokens[2].end], "ok");
@@ -251,7 +287,7 @@ mod tests {
 
     #[test]
     fn lexes_unix_and_windows_newlines() {
-        let tokens = lex("a\nb\r\n");
+        let tokens = lex("a\nb\r\n").expect("test input should lex cleanly");
         assert_eq!(
             tokens,
             vec![
@@ -344,7 +380,7 @@ mod tests {
     #[test]
     fn lexes_comments() {
         let input = "echo a#b # note\npwd";
-        let tokens = lex(input);
+        let tokens = lex(input).expect("test input should lex cleanly");
         assert_eq!(
             kinds(input),
             vec![
@@ -365,6 +401,33 @@ mod tests {
                 TokenKind::Newline,
                 TokenKind::Word(String::from("ok")),
             ]
+        );
+    }
+
+    #[test]
+    fn lexes_escaped_characters_in_words() {
+        assert_eq!(
+            kinds(r"my\ file.txt a\|b \#hi a\\b"),
+            vec![
+                TokenKind::Word(String::from("my file.txt")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("a|b")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("#hi")),
+                TokenKind::Space,
+                TokenKind::Word(String::from(r"a\b")),
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_trailing_backslash() {
+        assert_eq!(
+            lex(r"hi\"),
+            Err(LexError {
+                kind: LexErrorKind::TrailingBackslash,
+                pos: 2,
+            })
         );
     }
 }
