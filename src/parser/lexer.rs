@@ -17,6 +17,7 @@ pub enum TokenKind {
     Semi,
     Newline,
     Redirect(RedirectKind),
+    Comment,
 }
 
 /// kind of I/O redirection operator
@@ -40,6 +41,8 @@ pub fn lex(input: &str) -> Vec<Token> {
     while let Some(ch) = next_char(input, pos) {
         let token = if is_space(ch) {
             read_space(input, pos)
+        } else if ch == '#' {
+            read_comment(input, pos)
         } else if let Some(redir) = read_fd_redirect(input, pos) {
             redir
         } else if let Some(op) = read_operator(input, pos) {
@@ -58,7 +61,24 @@ fn next_char(input: &str, pos: usize) -> Option<char> {
     input[pos..].chars().next()
 }
 
-// only valid at token start so words like foo2>out stay foo2 + >
+fn read_comment(input: &str, start: usize) -> Token {
+    let mut pos = start;
+
+    while let Some(ch) = next_char(input, pos) {
+        if ch == '\n' || input[pos..].starts_with("\r\n") {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+
+    Token {
+        kind: TokenKind::Comment,
+        start,
+        end: pos,
+    }
+}
+
+// only valid at token start
 fn read_fd_redirect(input: &str, start: usize) -> Option<Token> {
     let rest = &input[start..];
 
@@ -317,6 +337,33 @@ mod tests {
                 TokenKind::Redirect(RedirectKind::Out),
                 TokenKind::Space,
                 TokenKind::Word(String::from("out")),
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_comments() {
+        let input = "echo a#b # note\npwd";
+        let tokens = lex(input);
+        assert_eq!(
+            kinds(input),
+            vec![
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("a#b")),
+                TokenKind::Space,
+                TokenKind::Comment,
+                TokenKind::Newline,
+                TokenKind::Word(String::from("pwd")),
+            ]
+        );
+        assert_eq!(&input[tokens[4].start..tokens[4].end], "# note");
+        assert_eq!(
+            kinds("# windows\r\nok"),
+            vec![
+                TokenKind::Comment,
+                TokenKind::Newline,
+                TokenKind::Word(String::from("ok")),
             ]
         );
     }
