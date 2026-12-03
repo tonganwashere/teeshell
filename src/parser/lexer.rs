@@ -10,6 +10,7 @@ pub struct Token {
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Word(String),
+    SingleQuoted(String),
     Space,
     Pipe,
     And,
@@ -33,7 +34,7 @@ pub enum RedirectKind {
     ErrToOut,
 }
 
-/// error returned when shell input cannot be tokenized
+/// error return when shell input cant be tokenized
 #[derive(Debug, PartialEq, Eq)]
 pub struct LexError {
     pub kind: LexErrorKind,
@@ -44,6 +45,7 @@ pub struct LexError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum LexErrorKind {
     TrailingBackslash,
+    UnterminatedSingleQuote,
 }
 
 /// split raw input into tokens
@@ -56,6 +58,8 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
             read_space(input, pos)
         } else if ch == '#' {
             read_comment(input, pos)
+        } else if ch == '\'' {
+            read_single_quoted(input, pos)?
         } else if let Some(redir) = read_fd_redirect(input, pos) {
             redir
         } else if let Some(op) = read_operator(input, pos) {
@@ -166,6 +170,53 @@ fn read_space(input: &str, start: usize) -> Token {
     }
 }
 
+fn read_single_quoted(input: &str, start: usize) -> Result<Token, LexError> {
+    let mut pos = start + 1;
+    let mut text = String::new();
+
+    while let Some(ch) = next_char(input, pos) {
+        if ch == '\'' {
+            pos += ch.len_utf8();
+            return Ok(Token {
+                kind: TokenKind::SingleQuoted(text),
+                start,
+                end: pos,
+            });
+        }
+
+        if ch == '\\' {
+            pos += ch.len_utf8();
+
+            match next_char(input, pos) {
+                Some('\'') => {
+                    text.push('\'');
+                    pos += 1;
+                }
+                Some('\\') => {
+                    text.push('\\');
+                    pos += 1;
+                }
+                Some(other) => {
+                    text.push('\\');
+                    text.push(other);
+                    pos += other.len_utf8();
+                }
+                None => break,
+            }
+
+            continue;
+        }
+
+        text.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    Err(LexError {
+        kind: LexErrorKind::UnterminatedSingleQuote,
+        pos: start,
+    })
+}
+
 fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
     let mut pos = start;
     let mut word = String::new();
@@ -191,7 +242,7 @@ fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
             continue;
         }
 
-        if is_space(ch) || read_operator(input, pos).is_some() {
+        if is_space(ch) || ch == '\'' || read_operator(input, pos).is_some() {
             break;
         }
 
@@ -427,6 +478,52 @@ mod tests {
             Err(LexError {
                 kind: LexErrorKind::TrailingBackslash,
                 pos: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn lexes_single_quoted_strings() {
+        assert_eq!(
+            kinds(r"'hello world' '' 'Don\'t' 'a\\b' 'a\nb' --name='Hor Tongan'"),
+            vec![
+                TokenKind::SingleQuoted(String::from("hello world")),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::new()),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::from("Don't")),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::from(r"a\b")),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::from(r"a\nb")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("--name=")),
+                TokenKind::SingleQuoted(String::from("Hor Tongan")),
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_unterminated_single_quote() {
+        assert_eq!(
+            lex("echo 'hello"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSingleQuote,
+                pos: 5,
+            })
+        );
+        assert_eq!(
+            lex(r"'hello\'"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSingleQuote,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            lex("'hello\\"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSingleQuote,
+                pos: 0,
             })
         );
     }
