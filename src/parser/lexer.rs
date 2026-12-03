@@ -11,6 +11,7 @@ pub struct Token {
 pub enum TokenKind {
     Word(String),
     SingleQuoted(String),
+    Var(String),
     Space,
     Pipe,
     And,
@@ -60,6 +61,8 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
             read_comment(input, pos)
         } else if ch == '\'' {
             read_single_quoted(input, pos)?
+        } else if ch == '$' {
+            read_dollar(input, pos)
         } else if let Some(redir) = read_fd_redirect(input, pos) {
             redir
         } else if let Some(op) = read_operator(input, pos) {
@@ -217,6 +220,37 @@ fn read_single_quoted(input: &str, start: usize) -> Result<Token, LexError> {
     })
 }
 
+fn read_dollar(input: &str, start: usize) -> Token {
+    let name_start = start + 1;
+    let mut pos = name_start;
+
+    match next_char(input, pos) {
+        Some(ch) if is_var_start(ch) => {
+            pos += ch.len_utf8();
+        }
+        _ => {
+            return Token {
+                kind: TokenKind::Word(String::from("$")),
+                start,
+                end: start + 1,
+            };
+        }
+    }
+
+    while let Some(ch) = next_char(input, pos) {
+        if !is_var_char(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+
+    Token {
+        kind: TokenKind::Var(String::from(&input[name_start..pos])),
+        start,
+        end: pos,
+    }
+}
+
 fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
     let mut pos = start;
     let mut word = String::new();
@@ -242,7 +276,7 @@ fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
             continue;
         }
 
-        if is_space(ch) || ch == '\'' || read_operator(input, pos).is_some() {
+        if is_space(ch) || ch == '\'' || ch == '$' || read_operator(input, pos).is_some() {
             break;
         }
 
@@ -259,6 +293,14 @@ fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
 
 fn is_space(ch: char) -> bool {
     ch == ' ' || ch == '\t'
+}
+
+fn is_var_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_var_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 #[cfg(test)]
@@ -525,6 +567,50 @@ mod tests {
                 kind: LexErrorKind::UnterminatedSingleQuote,
                 pos: 0,
             })
+        );
+    }
+
+    #[test]
+    fn lexes_variables() {
+        assert_eq!(
+            kinds("echo $name $status $_a1 foo$bar"),
+            vec![
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::Var(String::from("name")),
+                TokenKind::Space,
+                TokenKind::Var(String::from("status")),
+                TokenKind::Space,
+                TokenKind::Var(String::from("_a1")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("foo")),
+                TokenKind::Var(String::from("bar")),
+            ]
+        );
+        assert_eq!(
+            lex("$name"),
+            Ok(vec![Token {
+                kind: TokenKind::Var(String::from("name")),
+                start: 0,
+                end: 5,
+            }])
+        );
+    }
+
+    #[test]
+    fn keeps_bare_or_escaped_dollar_literal() {
+        assert_eq!(
+            kinds(r"$ $100 \$name '$name'"),
+            vec![
+                TokenKind::Word(String::from("$")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("$")),
+                TokenKind::Word(String::from("100")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("$name")),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::from("$name")),
+            ]
         );
     }
 }
