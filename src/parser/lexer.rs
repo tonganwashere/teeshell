@@ -87,13 +87,7 @@ fn lex_tokens(
         }
 
         if input[pos..].starts_with("$(") {
-            let open_pos = pos;
-            tokens.push(Token {
-                kind: TokenKind::SubstStart,
-                start: open_pos,
-                end: open_pos + 2,
-            });
-            pos = lex_tokens(input, open_pos + 2, Some(open_pos), tokens)?;
+            pos = read_subst(input, pos, tokens)?;
             continue;
         }
 
@@ -345,6 +339,16 @@ fn read_var_name_end(input: &str, start: usize) -> usize {
     pos
 }
 
+fn read_subst(input: &str, open_pos: usize, tokens: &mut Vec<Token>) -> Result<usize, LexError> {
+    tokens.push(Token {
+        kind: TokenKind::SubstStart,
+        start: open_pos,
+        end: open_pos + 2,
+    });
+
+    lex_tokens(input, open_pos + 2, Some(open_pos), tokens)
+}
+
 fn read_double_quoted(
     input: &str,
     start: usize,
@@ -358,17 +362,11 @@ fn read_double_quoted(
 
     let mut pos = start + 1;
     let mut text = String::new();
-    let text_start = pos;
+    let mut text_start = pos;
 
     while let Some(ch) = next_char(input, pos) {
         if ch == '"' {
-            if !text.is_empty() {
-                tokens.push(Token {
-                    kind: TokenKind::DoubleQuoted(text),
-                    start: text_start,
-                    end: pos,
-                });
-            }
+            flush_text(text, text_start, pos, tokens);
             tokens.push(Token {
                 kind: TokenKind::DoubleQuoteEnd,
                 start: pos,
@@ -382,6 +380,32 @@ fn read_double_quoted(
             continue;
         }
 
+        if input[pos..].starts_with("$(") {
+            text = flush_text(text, text_start, pos, tokens);
+            pos = read_subst(input, pos, tokens)?;
+            text_start = pos;
+            continue;
+        }
+
+        if ch == '$' {
+            let token = read_dollar(input, pos)?;
+
+            match token.kind {
+                TokenKind::Var(_) => {
+                    text = flush_text(text, text_start, pos, tokens);
+                    pos = token.end;
+                    tokens.push(token);
+                    text_start = pos;
+                }
+                _ => {
+                    text.push('$');
+                    pos += 1;
+                }
+            }
+
+            continue;
+        }
+
         text.push(ch);
         pos += ch.len_utf8();
     }
@@ -390,6 +414,19 @@ fn read_double_quoted(
         kind: LexErrorKind::UnterminatedDoubleQuote,
         pos: start,
     })
+}
+
+fn flush_text(text: String, start: usize, end: usize, tokens: &mut Vec<Token>) -> String {
+    if !text.is_empty() {
+        tokens.push(Token {
+            kind: TokenKind::DoubleQuoted(text),
+            start,
+            end,
+        });
+        return String::new();
+    }
+
+    text
 }
 
 fn read_double_quote_escape(input: &str, start: usize, text: &mut String) -> usize {
@@ -977,6 +1014,73 @@ mod tests {
         );
         assert_eq!(
             lex("\"hello\\"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedDoubleQuote,
+                pos: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn lexes_expansions_inside_double_quotes() {
+        assert_eq!(
+            kinds(r#""Hello, $name!" "${file}_2" "cost: $5 and $""#),
+            vec![
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("Hello, ")),
+                TokenKind::Var(String::from("name")),
+                TokenKind::DoubleQuoted(String::from("!")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::Var(String::from("file")),
+                TokenKind::DoubleQuoted(String::from("_2")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("cost: $5 and $")),
+                TokenKind::DoubleQuoteEnd,
+            ]
+        );
+        assert_eq!(
+            kinds(r#""in $(echo "hi")" "\$name \${file} \$(pwd)""#),
+            vec![
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("in ")),
+                TokenKind::SubstStart,
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("hi")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::SubstEnd,
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("$name ${file} $(pwd)")),
+                TokenKind::DoubleQuoteEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_inside_double_quotes() {
+        assert_eq!(
+            lex("\"${file"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedVariable,
+                pos: 1,
+            })
+        );
+        assert_eq!(
+            lex("\"$(pwd"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSubst,
+                pos: 1,
+            })
+        );
+        assert_eq!(
+            lex("\"$(pwd)"),
             Err(LexError {
                 kind: LexErrorKind::UnterminatedDoubleQuote,
                 pos: 0,
