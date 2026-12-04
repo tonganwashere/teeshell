@@ -11,6 +11,9 @@ pub struct Token {
 pub enum TokenKind {
     Word(String),
     SingleQuoted(String),
+    DoubleQuoteStart,
+    DoubleQuoted(String),
+    DoubleQuoteEnd,
     Var(String),
     SubstStart,
     SubstEnd,
@@ -49,6 +52,7 @@ pub struct LexError {
 pub enum LexErrorKind {
     TrailingBackslash,
     UnterminatedSingleQuote,
+    UnterminatedDoubleQuote,
     UnterminatedVariable,
     InvalidVariable,
     UnterminatedSubst,
@@ -90,6 +94,11 @@ fn lex_tokens(
                 end: open_pos + 2,
             });
             pos = lex_tokens(input, open_pos + 2, Some(open_pos), tokens)?;
+            continue;
+        }
+
+        if ch == '"' {
+            pos = read_double_quoted(input, pos, tokens)?;
             continue;
         }
 
@@ -336,6 +345,83 @@ fn read_var_name_end(input: &str, start: usize) -> usize {
     pos
 }
 
+fn read_double_quoted(
+    input: &str,
+    start: usize,
+    tokens: &mut Vec<Token>,
+) -> Result<usize, LexError> {
+    tokens.push(Token {
+        kind: TokenKind::DoubleQuoteStart,
+        start,
+        end: start + 1,
+    });
+
+    let mut pos = start + 1;
+    let mut text = String::new();
+    let text_start = pos;
+
+    while let Some(ch) = next_char(input, pos) {
+        if ch == '"' {
+            if !text.is_empty() {
+                tokens.push(Token {
+                    kind: TokenKind::DoubleQuoted(text),
+                    start: text_start,
+                    end: pos,
+                });
+            }
+            tokens.push(Token {
+                kind: TokenKind::DoubleQuoteEnd,
+                start: pos,
+                end: pos + 1,
+            });
+            return Ok(pos + 1);
+        }
+
+        if ch == '\\' {
+            pos = read_double_quote_escape(input, pos, &mut text);
+            continue;
+        }
+
+        text.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    Err(LexError {
+        kind: LexErrorKind::UnterminatedDoubleQuote,
+        pos: start,
+    })
+}
+
+fn read_double_quote_escape(input: &str, start: usize, text: &mut String) -> usize {
+    let next_pos = start + 1;
+
+    if input[next_pos..].starts_with("\r\n") {
+        return next_pos + 2;
+    }
+
+    match next_char(input, next_pos) {
+        Some('\n') => next_pos + 1,
+        Some('"') => {
+            text.push('"');
+            next_pos + 1
+        }
+        Some('$') => {
+            text.push('$');
+            next_pos + 1
+        }
+        Some('\\') => {
+            text.push('\\');
+            next_pos + 1
+        }
+        Some(other) => {
+            text.push('\\');
+            text.push(other);
+            next_pos + other.len_utf8()
+        }
+        None => next_pos,
+    }
+}
+
 fn read_word(input: &str, start: usize, in_subst: bool) -> Result<Token, LexError> {
     let mut pos = start;
     let mut word = String::new();
@@ -363,6 +449,7 @@ fn read_word(input: &str, start: usize, in_subst: bool) -> Result<Token, LexErro
 
         if is_space(ch)
             || ch == '\''
+            || ch == '"'
             || ch == '$'
             || (in_subst && ch == ')')
             || read_operator(input, pos).is_some()
@@ -819,6 +906,79 @@ mod tests {
             lex("$(echo $(pwd)"),
             Err(LexError {
                 kind: LexErrorKind::UnterminatedSubst,
+                pos: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn lexes_double_quoted_strings() {
+        assert_eq!(
+            kinds(r#""hello world" "" "a\"b" "a\$b" "a\\b" "C:\new" --name="Hor Tongan""#),
+            vec![
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("hello world")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("a\"b")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("a$b")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from(r"a\b")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from(r"C:\new")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::Word(String::from("--name=")),
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("Hor Tongan")),
+                TokenKind::DoubleQuoteEnd,
+            ]
+        );
+        assert_eq!(
+            kinds("\"a\\\nb\" \"c\\\r\nd\""),
+            vec![
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("ab")),
+                TokenKind::DoubleQuoteEnd,
+                TokenKind::Space,
+                TokenKind::DoubleQuoteStart,
+                TokenKind::DoubleQuoted(String::from("cd")),
+                TokenKind::DoubleQuoteEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_unterminated_double_quote() {
+        assert_eq!(
+            lex("echo \"hello"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedDoubleQuote,
+                pos: 5,
+            })
+        );
+        assert_eq!(
+            lex("\"hello\\\""),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedDoubleQuote,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            lex("\"hello\\"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedDoubleQuote,
                 pos: 0,
             })
         );
