@@ -12,6 +12,8 @@ pub enum TokenKind {
     Word(String),
     SingleQuoted(String),
     Var(String),
+    SubstStart,
+    SubstEnd,
     Space,
     Pipe,
     And,
@@ -47,14 +49,50 @@ pub struct LexError {
 pub enum LexErrorKind {
     TrailingBackslash,
     UnterminatedSingleQuote,
+    UnterminatedVariable,
+    InvalidVariable,
+    UnterminatedSubst,
 }
 
 /// split raw input into tokens
 pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
-    let mut pos = 0;
+
+    lex_tokens(input, 0, None, &mut tokens)?;
+
+    Ok(tokens)
+}
+
+fn lex_tokens(
+    input: &str,
+    start: usize,
+    subst_open: Option<usize>,
+    tokens: &mut Vec<Token>,
+) -> Result<usize, LexError> {
+    let mut pos = start;
+    let in_subst = subst_open.is_some();
 
     while let Some(ch) = next_char(input, pos) {
+        if in_subst && ch == ')' {
+            tokens.push(Token {
+                kind: TokenKind::SubstEnd,
+                start: pos,
+                end: pos + 1,
+            });
+            return Ok(pos + 1);
+        }
+
+        if input[pos..].starts_with("$(") {
+            let open_pos = pos;
+            tokens.push(Token {
+                kind: TokenKind::SubstStart,
+                start: open_pos,
+                end: open_pos + 2,
+            });
+            pos = lex_tokens(input, open_pos + 2, Some(open_pos), tokens)?;
+            continue;
+        }
+
         let token = if is_space(ch) {
             read_space(input, pos)
         } else if ch == '#' {
@@ -62,19 +100,26 @@ pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
         } else if ch == '\'' {
             read_single_quoted(input, pos)?
         } else if ch == '$' {
-            read_dollar(input, pos)
+            read_dollar(input, pos)?
         } else if let Some(redir) = read_fd_redirect(input, pos) {
             redir
         } else if let Some(op) = read_operator(input, pos) {
             op
         } else {
-            read_word(input, pos)?
+            read_word(input, pos, in_subst)?
         };
         pos = token.end;
         tokens.push(token);
     }
 
-    Ok(tokens)
+    if let Some(open_pos) = subst_open {
+        return Err(LexError {
+            kind: LexErrorKind::UnterminatedSubst,
+            pos: open_pos,
+        });
+    }
+
+    Ok(pos)
 }
 
 fn next_char(input: &str, pos: usize) -> Option<char> {
@@ -220,21 +265,65 @@ fn read_single_quoted(input: &str, start: usize) -> Result<Token, LexError> {
     })
 }
 
-fn read_dollar(input: &str, start: usize) -> Token {
+fn read_dollar(input: &str, start: usize) -> Result<Token, LexError> {
+    if input[start..].starts_with("${") {
+        return read_braced_variable(input, start);
+    }
+
     let name_start = start + 1;
-    let mut pos = name_start;
+    let end = read_var_name_end(input, name_start);
+
+    if end == name_start {
+        return Ok(Token {
+            kind: TokenKind::Word(String::from("$")),
+            start,
+            end: start + 1,
+        });
+    }
+
+    Ok(Token {
+        kind: TokenKind::Var(String::from(&input[name_start..end])),
+        start,
+        end,
+    })
+}
+
+fn read_braced_variable(input: &str, start: usize) -> Result<Token, LexError> {
+    let name_start = start + 2;
+    let name_end = read_var_name_end(input, name_start);
+
+    if name_end == name_start {
+        let kind = match next_char(input, name_start) {
+            None => LexErrorKind::UnterminatedVariable,
+            Some(_) => LexErrorKind::InvalidVariable,
+        };
+
+        return Err(LexError { kind, pos: start });
+    }
+
+    match next_char(input, name_end) {
+        Some('}') => Ok(Token {
+            kind: TokenKind::Var(String::from(&input[name_start..name_end])),
+            start,
+            end: name_end + 1,
+        }),
+        None => Err(LexError {
+            kind: LexErrorKind::UnterminatedVariable,
+            pos: start,
+        }),
+        Some(_) => Err(LexError {
+            kind: LexErrorKind::InvalidVariable,
+            pos: start,
+        }),
+    }
+}
+
+fn read_var_name_end(input: &str, start: usize) -> usize {
+    let mut pos = start;
 
     match next_char(input, pos) {
-        Some(ch) if is_var_start(ch) => {
-            pos += ch.len_utf8();
-        }
-        _ => {
-            return Token {
-                kind: TokenKind::Word(String::from("$")),
-                start,
-                end: start + 1,
-            };
-        }
+        Some(ch) if is_var_start(ch) => pos += ch.len_utf8(),
+        _ => return start,
     }
 
     while let Some(ch) = next_char(input, pos) {
@@ -244,14 +333,10 @@ fn read_dollar(input: &str, start: usize) -> Token {
         pos += ch.len_utf8();
     }
 
-    Token {
-        kind: TokenKind::Var(String::from(&input[name_start..pos])),
-        start,
-        end: pos,
-    }
+    pos
 }
 
-fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
+fn read_word(input: &str, start: usize, in_subst: bool) -> Result<Token, LexError> {
     let mut pos = start;
     let mut word = String::new();
 
@@ -276,7 +361,12 @@ fn read_word(input: &str, start: usize) -> Result<Token, LexError> {
             continue;
         }
 
-        if is_space(ch) || ch == '\'' || ch == '$' || read_operator(input, pos).is_some() {
+        if is_space(ch)
+            || ch == '\''
+            || ch == '$'
+            || (in_subst && ch == ')')
+            || read_operator(input, pos).is_some()
+        {
             break;
         }
 
@@ -611,6 +701,126 @@ mod tests {
                 TokenKind::Space,
                 TokenKind::SingleQuoted(String::from("$name")),
             ]
+        );
+    }
+
+    #[test]
+    fn lexes_braced_variables() {
+        assert_eq!(
+            kinds(r"${file}_2 ${status} \${file}"),
+            vec![
+                TokenKind::Var(String::from("file")),
+                TokenKind::Word(String::from("_2")),
+                TokenKind::Space,
+                TokenKind::Var(String::from("status")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("${file}")),
+            ]
+        );
+        assert_eq!(
+            lex("${file}"),
+            Ok(vec![Token {
+                kind: TokenKind::Var(String::from("file")),
+                start: 0,
+                end: 7,
+            }])
+        );
+    }
+
+    #[test]
+    fn errors_on_bad_braced_variables() {
+        assert_eq!(
+            lex("${"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedVariable,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            lex("echo ${file"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedVariable,
+                pos: 5,
+            })
+        );
+        assert_eq!(
+            lex("${}"),
+            Err(LexError {
+                kind: LexErrorKind::InvalidVariable,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            lex("${1a}"),
+            Err(LexError {
+                kind: LexErrorKind::InvalidVariable,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            lex("${a-b}"),
+            Err(LexError {
+                kind: LexErrorKind::InvalidVariable,
+                pos: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn lexes_command_substitution() {
+        assert_eq!(
+            kinds("echo $(basename $(pwd))"),
+            vec![
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::SubstStart,
+                TokenKind::Word(String::from("basename")),
+                TokenKind::Space,
+                TokenKind::SubstStart,
+                TokenKind::Word(String::from("pwd")),
+                TokenKind::SubstEnd,
+                TokenKind::SubstEnd,
+            ]
+        );
+        assert_eq!(
+            kinds(r"(hi) ($(pwd)) \$(pwd) $(echo 'a)b' a\)b)"),
+            vec![
+                TokenKind::Word(String::from("(hi)")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("(")),
+                TokenKind::SubstStart,
+                TokenKind::Word(String::from("pwd")),
+                TokenKind::SubstEnd,
+                TokenKind::Word(String::from(")")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("$(pwd)")),
+                TokenKind::Space,
+                TokenKind::SubstStart,
+                TokenKind::Word(String::from("echo")),
+                TokenKind::Space,
+                TokenKind::SingleQuoted(String::from("a)b")),
+                TokenKind::Space,
+                TokenKind::Word(String::from("a)b")),
+                TokenKind::SubstEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_unterminated_subst() {
+        assert_eq!(
+            lex("echo $(pwd"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSubst,
+                pos: 5,
+            })
+        );
+        assert_eq!(
+            lex("$(echo $(pwd)"),
+            Err(LexError {
+                kind: LexErrorKind::UnterminatedSubst,
+                pos: 0,
+            })
         );
     }
 }
