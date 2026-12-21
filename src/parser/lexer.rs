@@ -28,7 +28,7 @@ pub enum TokenKind {
 }
 
 /// kind of I/O redirection operator
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectKind {
     In,
     Out,

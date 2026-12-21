@@ -1,8 +1,8 @@
 pub mod ast;
 pub mod lexer;
 
-use ast::{Chain, Command, Pipeline, Program, Word, WordPart};
-use lexer::{LexErrorKind, Token, TokenKind, lex};
+use ast::{Chain, Command, Pipeline, Program, Redirect, Word, WordPart};
+use lexer::{LexErrorKind, RedirectKind, Token, TokenKind, lex};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParseError {
@@ -14,6 +14,7 @@ pub struct ParseError {
 pub enum ParseErrorKind {
     Lex(LexErrorKind),
     UnexpectedToken,
+    MissingRedirectTarget,
 }
 
 pub fn parse(input: &str) -> Result<Program, ParseError> {
@@ -27,17 +28,12 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
         }
     };
 
-    let mut pos = skip_ignored(&tokens, 0);
+    let pos = skip_ignored(&tokens, 0);
     if pos == tokens.len() {
         return Ok(Program { chains: Vec::new() });
     }
 
-    let mut words = Vec::new();
-
-    while let Some((word, next_pos)) = parse_word(&tokens, pos)? {
-        words.push(word);
-        pos = skip_ignored(&tokens, next_pos);
-    }
+    let (command, pos) = parse_command(&tokens, pos)?;
 
     if let Some(token) = tokens.get(pos) {
         return Err(ParseError {
@@ -45,11 +41,6 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
             pos: token.start,
         });
     }
-
-    let command = Command {
-        words,
-        redirects: Vec::new(),
-    };
 
     Ok(Program {
         chains: vec![Chain {
@@ -59,6 +50,69 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
             rest: Vec::new(),
         }],
     })
+}
+
+fn parse_command(tokens: &[Token], start: usize) -> Result<(Command, usize), ParseError> {
+    let mut pos = start;
+    let mut words = Vec::new();
+    let mut redirects = Vec::new();
+
+    while let Some(token) = tokens.get(pos) {
+        if let TokenKind::Redirect(kind) = token.kind {
+            let (redir, next_pos) = parse_redirect(tokens, pos, kind, token.start)?;
+            redirects.push(redir);
+            pos = skip_ignored(tokens, next_pos);
+            continue;
+        }
+
+        match parse_word(tokens, pos)? {
+            Some((word, next_pos)) => {
+                words.push(word);
+                pos = skip_ignored(tokens, next_pos);
+            }
+            None => break,
+        }
+    }
+
+    if words.is_empty() {
+        let err_pos = match tokens.get(start) {
+            Some(token) => token.start,
+            None => 0,
+        };
+        return Err(ParseError {
+            kind: ParseErrorKind::UnexpectedToken,
+            pos: err_pos,
+        });
+    }
+
+    Ok((Command { words, redirects }, pos))
+}
+
+fn parse_redirect(
+    tokens: &[Token],
+    start: usize,
+    kind: RedirectKind,
+    op_pos: usize,
+) -> Result<(Redirect, usize), ParseError> {
+    if kind == RedirectKind::ErrToOut {
+        return Ok((Redirect { kind, target: None }, start + 1));
+    }
+
+    let target_pos = skip_ignored(tokens, start + 1);
+
+    match parse_word(tokens, target_pos)? {
+        Some((word, next_pos)) => Ok((
+            Redirect {
+                kind,
+                target: Some(word),
+            },
+            next_pos,
+        )),
+        None => Err(ParseError {
+            kind: ParseErrorKind::MissingRedirectTarget,
+            pos: op_pos,
+        }),
+    }
 }
 
 fn parse_word(tokens: &[Token], start: usize) -> Result<Option<(Word, usize)>, ParseError> {
@@ -233,6 +287,65 @@ mod tests {
                     ],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn parses_command_redirections() {
+        let program = parse("< in.txt sort >out.txt 2>&1").expect("should parse");
+        let cmd = &program.chains[0].first.commands[0];
+
+        assert_eq!(
+            cmd.words,
+            vec![Word {
+                parts: vec![WordPart::Literal(String::from("sort"))],
+            }]
+        );
+        assert_eq!(
+            cmd.redirects,
+            vec![
+                Redirect {
+                    kind: RedirectKind::In,
+                    target: Some(Word {
+                        parts: vec![WordPart::Literal(String::from("in.txt"))],
+                    }),
+                },
+                Redirect {
+                    kind: RedirectKind::Out,
+                    target: Some(Word {
+                        parts: vec![WordPart::Literal(String::from("out.txt"))],
+                    }),
+                },
+                Redirect {
+                    kind: RedirectKind::ErrToOut,
+                    target: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_bad_redirections() {
+        assert_eq!(
+            parse("echo hi >"),
+            Err(ParseError {
+                kind: ParseErrorKind::MissingRedirectTarget,
+                pos: 8,
+            })
+        );
+        assert_eq!(
+            parse("echo hi > | sort"),
+            Err(ParseError {
+                kind: ParseErrorKind::MissingRedirectTarget,
+                pos: 8,
+            })
+        );
+        assert_eq!(
+            parse("> out.txt"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 0,
+            })
         );
     }
 }
