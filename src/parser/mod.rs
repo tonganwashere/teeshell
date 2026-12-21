@@ -34,7 +34,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
 
     let mut words = Vec::new();
 
-    while let Some((word, next_pos)) = parse_word(&tokens, pos) {
+    while let Some((word, next_pos)) = parse_word(&tokens, pos)? {
         words.push(word);
         pos = skip_ignored(&tokens, next_pos);
     }
@@ -61,7 +61,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
     })
 }
 
-fn parse_word(tokens: &[Token], start: usize) -> Option<(Word, usize)> {
+fn parse_word(tokens: &[Token], start: usize) -> Result<Option<(Word, usize)>, ParseError> {
     let mut pos = start;
     let mut parts = Vec::new();
 
@@ -75,15 +75,57 @@ fn parse_word(tokens: &[Token], start: usize) -> Option<(Word, usize)> {
                 parts.push(WordPart::Var(name.clone()));
                 pos += 1;
             }
+            TokenKind::DoubleQuoteStart => {
+                let (part, next_pos) = parse_double_quoted(tokens, pos)?;
+                parts.push(part);
+                pos = next_pos;
+            }
             _ => break,
         }
     }
 
     if parts.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some((Word { parts }, pos))
+    Ok(Some((Word { parts }, pos)))
+}
+
+fn parse_double_quoted(tokens: &[Token], start: usize) -> Result<(WordPart, usize), ParseError> {
+    let mut pos = start + 1;
+    let mut parts = Vec::new();
+
+    while let Some(token) = tokens.get(pos) {
+        match &token.kind {
+            TokenKind::DoubleQuoteEnd => {
+                return Ok((WordPart::DoubleQuoted(parts), pos + 1));
+            }
+            TokenKind::DoubleQuoted(text) => {
+                parts.push(WordPart::Literal(text.clone()));
+                pos += 1;
+            }
+            TokenKind::Var(name) => {
+                parts.push(WordPart::Var(name.clone()));
+                pos += 1;
+            }
+            _ => {
+                return Err(ParseError {
+                    kind: ParseErrorKind::UnexpectedToken,
+                    pos: token.start,
+                });
+            }
+        }
+    }
+
+    let err_pos = match tokens.get(start) {
+        Some(t) => t.start,
+        None => 0,
+    };
+
+    Err(ParseError {
+        kind: ParseErrorKind::UnexpectedToken,
+        pos: err_pos,
+    })
 }
 
 fn skip_ignored(tokens: &[Token], mut pos: usize) -> usize {
@@ -159,6 +201,38 @@ mod tests {
                 kind: ParseErrorKind::UnexpectedToken,
                 pos: 0,
             })
+        );
+    }
+
+    #[test]
+    fn parses_double_quoted_words() {
+        let program =
+            parse(r#"echo "Hello, $name!" "" --name="Hor Tongan""#).expect("should parse");
+        let words = &program.chains[0].first.commands[0].words;
+
+        assert_eq!(
+            words,
+            &vec![
+                Word {
+                    parts: vec![WordPart::Literal(String::from("echo"))],
+                },
+                Word {
+                    parts: vec![WordPart::DoubleQuoted(vec![
+                        WordPart::Literal(String::from("Hello, ")),
+                        WordPart::Var(String::from("name")),
+                        WordPart::Literal(String::from("!")),
+                    ])],
+                },
+                Word {
+                    parts: vec![WordPart::DoubleQuoted(Vec::new())],
+                },
+                Word {
+                    parts: vec![
+                        WordPart::Literal(String::from("--name=")),
+                        WordPart::DoubleQuoted(vec![WordPart::Literal(String::from("Hor Tongan"))]),
+                    ],
+                },
+            ]
         );
     }
 }
