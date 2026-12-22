@@ -28,12 +28,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
         }
     };
 
-    let pos = skip_ignored(&tokens, 0);
-    if pos == tokens.len() {
-        return Ok(Program { chains: Vec::new() });
-    }
-
-    let (chain, pos) = parse_chain(&tokens, pos)?;
+    let (program, pos) = parse_program(&tokens, 0)?;
 
     if let Some(token) = tokens.get(pos) {
         return Err(ParseError {
@@ -42,9 +37,27 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
         });
     }
 
-    Ok(Program {
-        chains: vec![chain],
-    })
+    Ok(program)
+}
+
+fn parse_program(tokens: &[Token], start: usize) -> Result<(Program, usize), ParseError> {
+    let mut pos = skip_newlines(tokens, start);
+    let mut chains = Vec::new();
+
+    while pos < tokens.len() {
+        let (chain, next_pos) = parse_chain(tokens, pos)?;
+        chains.push(chain);
+        pos = skip_ignored(tokens, next_pos);
+
+        match tokens.get(pos) {
+            Some(token) if token.kind == TokenKind::Semi || token.kind == TokenKind::Newline => {
+                pos = skip_newlines(tokens, pos + 1);
+            }
+            _ => break,
+        }
+    }
+
+    Ok((Program { chains }, pos))
 }
 
 fn parse_chain(tokens: &[Token], start: usize) -> Result<(Chain, usize), ParseError> {
@@ -237,6 +250,17 @@ fn skip_ignored(tokens: &[Token], mut pos: usize) -> usize {
     while let Some(token) = tokens.get(pos) {
         match token.kind {
             TokenKind::Space | TokenKind::Comment => pos += 1,
+            _ => break,
+        }
+    }
+
+    pos
+}
+
+fn skip_newlines(tokens: &[Token], mut pos: usize) -> usize {
+    while let Some(token) = tokens.get(pos) {
+        match token.kind {
+            TokenKind::Space | TokenKind::Comment | TokenKind::Newline => pos += 1,
             _ => break,
         }
     }
@@ -474,6 +498,33 @@ mod tests {
             Err(ParseError {
                 kind: ParseErrorKind::UnexpectedToken,
                 pos: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_multiple_chains() {
+        let program = parse("echo a; echo b\n\n# hi\necho c;").expect("should parse");
+        assert_eq!(program.chains.len(), 3);
+
+        let blank = parse("\n  # only comments\n\n").expect("should parse");
+        assert!(blank.chains.is_empty());
+    }
+
+    #[test]
+    fn errors_on_bad_semicolon() {
+        assert_eq!(
+            parse("; echo a"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 0,
+            })
+        );
+        assert_eq!(
+            parse("echo a;; echo b"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 7,
             })
         );
     }
