@@ -44,7 +44,11 @@ fn parse_program(tokens: &[Token], start: usize) -> Result<(Program, usize), Par
     let mut pos = skip_newlines(tokens, start);
     let mut chains = Vec::new();
 
-    while pos < tokens.len() {
+    while let Some(token) = tokens.get(pos) {
+        if token.kind == TokenKind::SubstEnd {
+            break;
+        }
+
         let (chain, next_pos) = parse_chain(tokens, pos)?;
         chains.push(chain);
         pos = skip_ignored(tokens, next_pos);
@@ -198,6 +202,11 @@ fn parse_word(tokens: &[Token], start: usize) -> Result<Option<(Word, usize)>, P
                 parts.push(part);
                 pos = next_pos;
             }
+            TokenKind::SubstStart => {
+                let (part, next_pos) = parse_subst(tokens, pos)?;
+                parts.push(part);
+                pos = next_pos;
+            }
             _ => break,
         }
     }
@@ -226,6 +235,11 @@ fn parse_double_quoted(tokens: &[Token], start: usize) -> Result<(WordPart, usiz
                 parts.push(WordPart::Var(name.clone()));
                 pos += 1;
             }
+            TokenKind::SubstStart => {
+                let (part, next_pos) = parse_subst(tokens, pos)?;
+                parts.push(part);
+                pos = next_pos;
+            }
             _ => {
                 return Err(ParseError {
                     kind: ParseErrorKind::UnexpectedToken,
@@ -244,6 +258,30 @@ fn parse_double_quoted(tokens: &[Token], start: usize) -> Result<(WordPart, usiz
         kind: ParseErrorKind::UnexpectedToken,
         pos: err_pos,
     })
+}
+
+fn parse_subst(tokens: &[Token], start: usize) -> Result<(WordPart, usize), ParseError> {
+    let (program, pos) = parse_program(tokens, start + 1)?;
+
+    match tokens.get(pos) {
+        Some(token) if token.kind == TokenKind::SubstEnd => {
+            Ok((WordPart::CommandSubst(program), pos + 1))
+        }
+        Some(token) => Err(ParseError {
+            kind: ParseErrorKind::UnexpectedToken,
+            pos: token.start,
+        }),
+        None => {
+            let err_pos = match tokens.get(start) {
+                Some(t) => t.start,
+                None => 0,
+            };
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: err_pos,
+            })
+        }
+    }
 }
 
 fn skip_ignored(tokens: &[Token], mut pos: usize) -> usize {
@@ -525,6 +563,50 @@ mod tests {
             Err(ParseError {
                 kind: ParseErrorKind::UnexpectedToken,
                 pos: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_command_substitution() {
+        let program = parse("echo dir=$(ls | sort) $()").expect("should parse");
+        let words = &program.chains[0].first.commands[0].words;
+
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[1].parts[0], WordPart::Literal(String::from("dir=")));
+        assert_eq!(
+            words[1].parts[1],
+            WordPart::CommandSubst(parse("ls | sort").expect("inner"))
+        );
+        assert_eq!(
+            words[2].parts,
+            vec![WordPart::CommandSubst(Program { chains: Vec::new() })]
+        );
+
+        let quoted = parse(r#"echo "in $(echo "hi")""#).expect("should parse");
+        assert_eq!(
+            quoted.chains[0].first.commands[0].words[1].parts,
+            vec![WordPart::DoubleQuoted(vec![
+                WordPart::Literal(String::from("in ")),
+                WordPart::CommandSubst(parse(r#"echo "hi""#).expect("inner")),
+            ])]
+        );
+    }
+
+    #[test]
+    fn errors_inside_command_substitution() {
+        assert_eq!(
+            parse("echo $(| ls)"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 7,
+            })
+        );
+        assert_eq!(
+            parse("echo $(ls |)"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 11,
             })
         );
     }
