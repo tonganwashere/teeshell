@@ -1,7 +1,7 @@
 pub mod ast;
 pub mod lexer;
 
-use ast::{Chain, Command, Pipeline, Program, Redirect, Word, WordPart};
+use ast::{Chain, ChainOp, ChainStep, Command, Pipeline, Program, Redirect, Word, WordPart};
 use lexer::{LexErrorKind, RedirectKind, Token, TokenKind, lex};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
         return Ok(Program { chains: Vec::new() });
     }
 
-    let (command, pos) = parse_command(&tokens, pos)?;
+    let (chain, pos) = parse_chain(&tokens, pos)?;
 
     if let Some(token) = tokens.get(pos) {
         return Err(ParseError {
@@ -43,13 +43,64 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
     }
 
     Ok(Program {
-        chains: vec![Chain {
-            first: Pipeline {
-                commands: vec![command],
-            },
-            rest: Vec::new(),
-        }],
+        chains: vec![chain],
     })
+}
+
+fn parse_chain(tokens: &[Token], start: usize) -> Result<(Chain, usize), ParseError> {
+    let (first, mut pos) = parse_pipeline(tokens, start)?;
+    let mut rest = Vec::new();
+
+    while let Some(token) = tokens.get(pos) {
+        let op = match token.kind {
+            TokenKind::And => ChainOp::And,
+            TokenKind::Or => ChainOp::Or,
+            _ => break,
+        };
+
+        let op_pos = token.start;
+        pos = skip_ignored(tokens, pos + 1);
+
+        if pos == tokens.len() {
+            return Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: op_pos,
+            });
+        }
+
+        let (pipeline, next_pos) = parse_pipeline(tokens, pos)?;
+        rest.push(ChainStep { op, pipeline });
+        pos = next_pos;
+    }
+
+    Ok((Chain { first, rest }, pos))
+}
+
+fn parse_pipeline(tokens: &[Token], start: usize) -> Result<(Pipeline, usize), ParseError> {
+    let (first, mut pos) = parse_command(tokens, start)?;
+    let mut commands = vec![first];
+
+    while let Some(token) = tokens.get(pos) {
+        if token.kind != TokenKind::Pipe {
+            break;
+        }
+
+        let pipe_pos = token.start;
+        pos = skip_ignored(tokens, pos + 1);
+
+        if pos == tokens.len() {
+            return Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: pipe_pos,
+            });
+        }
+
+        let (cmd, next_pos) = parse_command(tokens, pos)?;
+        commands.push(cmd);
+        pos = next_pos;
+    }
+
+    Ok((Pipeline { commands }, pos))
 }
 
 fn parse_command(tokens: &[Token], start: usize) -> Result<(Command, usize), ParseError> {
@@ -342,6 +393,84 @@ mod tests {
         );
         assert_eq!(
             parse("> out.txt"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_pipeline() {
+        let program = parse("ls -la | sort > out.txt | head").expect("should parse");
+        let cmds = &program.chains[0].first.commands;
+
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0].words,
+            vec![
+                Word {
+                    parts: vec![WordPart::Literal(String::from("ls"))],
+                },
+                Word {
+                    parts: vec![WordPart::Literal(String::from("-la"))],
+                },
+            ]
+        );
+        assert_eq!(cmds[1].words.len(), 1);
+        assert_eq!(cmds[1].redirects.len(), 1);
+        assert_eq!(cmds[2].words.len(), 1);
+    }
+
+    #[test]
+    fn errors_on_bad_pipeline() {
+        assert_eq!(
+            parse("ls |"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 3,
+            })
+        );
+        assert_eq!(
+            parse("ls | | sort"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_chain_and_precedence() {
+        let program = parse("a | b && c || d | e").expect("should parse");
+        let chain = &program.chains[0];
+
+        assert_eq!(chain.first.commands.len(), 2);
+        assert_eq!(chain.rest.len(), 2);
+        assert_eq!(chain.rest[0].op, ChainOp::And);
+        assert_eq!(chain.rest[0].pipeline.commands.len(), 1);
+        assert_eq!(chain.rest[1].op, ChainOp::Or);
+        assert_eq!(chain.rest[1].pipeline.commands.len(), 2);
+    }
+
+    #[test]
+    fn errors_on_bad_chain() {
+        assert_eq!(
+            parse("a &&"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 2,
+            })
+        );
+        assert_eq!(
+            parse("a && || b"),
+            Err(ParseError {
+                kind: ParseErrorKind::UnexpectedToken,
+                pos: 5,
+            })
+        );
+        assert_eq!(
+            parse("&& a"),
             Err(ParseError {
                 kind: ParseErrorKind::UnexpectedToken,
                 pos: 0,
