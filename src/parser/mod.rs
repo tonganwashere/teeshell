@@ -30,11 +30,8 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
 
     let (program, pos) = parse_program(&tokens, 0)?;
 
-    if let Some(token) = tokens.get(pos) {
-        return Err(ParseError {
-            kind: ParseErrorKind::UnexpectedToken,
-            pos: token.start,
-        });
+    if pos < tokens.len() {
+        return Err(unexpected_at(&tokens, pos));
     }
 
     Ok(program)
@@ -76,7 +73,7 @@ fn parse_chain(tokens: &[Token], start: usize) -> Result<(Chain, usize), ParseEr
         };
 
         let op_pos = token.start;
-        pos = skip_ignored(tokens, pos + 1);
+        pos = skip_newlines(tokens, pos + 1);
 
         if pos == tokens.len() {
             return Err(ParseError {
@@ -103,7 +100,7 @@ fn parse_pipeline(tokens: &[Token], start: usize) -> Result<(Pipeline, usize), P
         }
 
         let pipe_pos = token.start;
-        pos = skip_ignored(tokens, pos + 1);
+        pos = skip_newlines(tokens, pos + 1);
 
         if pos == tokens.len() {
             return Err(ParseError {
@@ -143,14 +140,7 @@ fn parse_command(tokens: &[Token], start: usize) -> Result<(Command, usize), Par
     }
 
     if words.is_empty() {
-        let err_pos = match tokens.get(start) {
-            Some(token) => token.start,
-            None => 0,
-        };
-        return Err(ParseError {
-            kind: ParseErrorKind::UnexpectedToken,
-            pos: err_pos,
-        });
+        return Err(unexpected_at(tokens, start));
     }
 
     Ok((Command { words, redirects }, pos))
@@ -240,24 +230,11 @@ fn parse_double_quoted(tokens: &[Token], start: usize) -> Result<(WordPart, usiz
                 parts.push(part);
                 pos = next_pos;
             }
-            _ => {
-                return Err(ParseError {
-                    kind: ParseErrorKind::UnexpectedToken,
-                    pos: token.start,
-                });
-            }
+            _ => return Err(unexpected_at(tokens, pos)),
         }
     }
 
-    let err_pos = match tokens.get(start) {
-        Some(t) => t.start,
-        None => 0,
-    };
-
-    Err(ParseError {
-        kind: ParseErrorKind::UnexpectedToken,
-        pos: err_pos,
-    })
+    Err(unexpected_at(tokens, start))
 }
 
 fn parse_subst(tokens: &[Token], start: usize) -> Result<(WordPart, usize), ParseError> {
@@ -267,20 +244,20 @@ fn parse_subst(tokens: &[Token], start: usize) -> Result<(WordPart, usize), Pars
         Some(token) if token.kind == TokenKind::SubstEnd => {
             Ok((WordPart::CommandSubst(program), pos + 1))
         }
-        Some(token) => Err(ParseError {
-            kind: ParseErrorKind::UnexpectedToken,
-            pos: token.start,
-        }),
-        None => {
-            let err_pos = match tokens.get(start) {
-                Some(t) => t.start,
-                None => 0,
-            };
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: err_pos,
-            })
-        }
+        Some(_) => Err(unexpected_at(tokens, pos)),
+        None => Err(unexpected_at(tokens, start)),
+    }
+}
+
+fn unexpected_at(tokens: &[Token], pos: usize) -> ParseError {
+    let err_pos = match tokens.get(pos) {
+        Some(token) => token.start,
+        None => 0,
+    };
+
+    ParseError {
+        kind: ParseErrorKind::UnexpectedToken,
+        pos: err_pos,
     }
 }
 
@@ -310,11 +287,29 @@ fn skip_newlines(tokens: &[Token], mut pos: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn lit(s: &str) -> WordPart {
+        WordPart::Literal(String::from(s))
+    }
+
+    fn var(s: &str) -> WordPart {
+        WordPart::Var(String::from(s))
+    }
+
+    fn word(s: &str) -> Word {
+        Word {
+            parts: vec![lit(s)],
+        }
+    }
+
     #[test]
     fn parses_empty_and_comment_only() {
         assert_eq!(parse(""), Ok(Program { chains: Vec::new() }));
         assert_eq!(
             parse("  # just a comment"),
+            Ok(Program { chains: Vec::new() })
+        );
+        assert_eq!(
+            parse("\n  # only comments\n\n"),
             Ok(Program { chains: Vec::new() })
         );
     }
@@ -327,47 +322,15 @@ mod tests {
         assert_eq!(
             words,
             &vec![
+                word("echo"),
                 Word {
-                    parts: vec![WordPart::Literal(String::from("echo"))],
+                    parts: vec![lit("--name="), lit("Hor Tongan")],
                 },
                 Word {
-                    parts: vec![
-                        WordPart::Literal(String::from("--name=")),
-                        WordPart::Literal(String::from("Hor Tongan")),
-                    ],
+                    parts: vec![var("file"), lit("_2")],
                 },
-                Word {
-                    parts: vec![
-                        WordPart::Var(String::from("file")),
-                        WordPart::Literal(String::from("_2")),
-                    ],
-                },
-                Word {
-                    parts: vec![WordPart::Literal(String::new())],
-                },
+                word(""),
             ]
-        );
-    }
-
-    #[test]
-    fn propagates_lex_error() {
-        assert_eq!(
-            parse("echo 'unclosed"),
-            Err(ParseError {
-                kind: ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote),
-                pos: 5,
-            })
-        );
-    }
-
-    #[test]
-    fn errors_on_unexpected_token() {
-        assert_eq!(
-            parse("| ls"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 0,
-            })
         );
     }
 
@@ -380,14 +343,12 @@ mod tests {
         assert_eq!(
             words,
             &vec![
-                Word {
-                    parts: vec![WordPart::Literal(String::from("echo"))],
-                },
+                word("echo"),
                 Word {
                     parts: vec![WordPart::DoubleQuoted(vec![
-                        WordPart::Literal(String::from("Hello, ")),
-                        WordPart::Var(String::from("name")),
-                        WordPart::Literal(String::from("!")),
+                        lit("Hello, "),
+                        var("name"),
+                        lit("!"),
                     ])],
                 },
                 Word {
@@ -395,8 +356,8 @@ mod tests {
                 },
                 Word {
                     parts: vec![
-                        WordPart::Literal(String::from("--name=")),
-                        WordPart::DoubleQuoted(vec![WordPart::Literal(String::from("Hor Tongan"))]),
+                        lit("--name="),
+                        WordPart::DoubleQuoted(vec![lit("Hor Tongan")]),
                     ],
                 },
             ]
@@ -408,26 +369,17 @@ mod tests {
         let program = parse("< in.txt sort >out.txt 2>&1").expect("should parse");
         let cmd = &program.chains[0].first.commands[0];
 
-        assert_eq!(
-            cmd.words,
-            vec![Word {
-                parts: vec![WordPart::Literal(String::from("sort"))],
-            }]
-        );
+        assert_eq!(cmd.words, vec![word("sort")]);
         assert_eq!(
             cmd.redirects,
             vec![
                 Redirect {
                     kind: RedirectKind::In,
-                    target: Some(Word {
-                        parts: vec![WordPart::Literal(String::from("in.txt"))],
-                    }),
+                    target: Some(word("in.txt")),
                 },
                 Redirect {
                     kind: RedirectKind::Out,
-                    target: Some(Word {
-                        parts: vec![WordPart::Literal(String::from("out.txt"))],
-                    }),
+                    target: Some(word("out.txt")),
                 },
                 Redirect {
                     kind: RedirectKind::ErrToOut,
@@ -438,75 +390,29 @@ mod tests {
     }
 
     #[test]
-    fn errors_on_bad_redirections() {
-        assert_eq!(
-            parse("echo hi >"),
-            Err(ParseError {
-                kind: ParseErrorKind::MissingRedirectTarget,
-                pos: 8,
-            })
-        );
-        assert_eq!(
-            parse("echo hi > | sort"),
-            Err(ParseError {
-                kind: ParseErrorKind::MissingRedirectTarget,
-                pos: 8,
-            })
-        );
-        assert_eq!(
-            parse("> out.txt"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 0,
-            })
-        );
-    }
-
-    #[test]
-    fn parses_pipeline() {
+    fn parses_pipeline_and_multiline_operators() {
         let program = parse("ls -la | sort > out.txt | head").expect("should parse");
         let cmds = &program.chains[0].first.commands;
-
         assert_eq!(cmds.len(), 3);
-        assert_eq!(
-            cmds[0].words,
-            vec![
-                Word {
-                    parts: vec![WordPart::Literal(String::from("ls"))],
-                },
-                Word {
-                    parts: vec![WordPart::Literal(String::from("-la"))],
-                },
-            ]
-        );
-        assert_eq!(cmds[1].words.len(), 1);
+        assert_eq!(cmds[0].words, vec![word("ls"), word("-la")]);
         assert_eq!(cmds[1].redirects.len(), 1);
-        assert_eq!(cmds[2].words.len(), 1);
+        assert_eq!(cmds[2].words, vec![word("head")]);
+
+        let multiline = parse("ls |\n# pipe note\nsort &&\necho ok ||\necho fail")
+            .expect("multiline operators should parse");
+        let chain = &multiline.chains[0];
+        assert_eq!(chain.first.commands.len(), 2);
+        assert_eq!(chain.rest.len(), 2);
+        assert_eq!(chain.rest[0].op, ChainOp::And);
+        assert_eq!(chain.rest[1].op, ChainOp::Or);
     }
 
     #[test]
-    fn errors_on_bad_pipeline() {
-        assert_eq!(
-            parse("ls |"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 3,
-            })
-        );
-        assert_eq!(
-            parse("ls | | sort"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 5,
-            })
-        );
-    }
+    fn parses_chain_and_multiple_statements() {
+        let program = parse("a | b && c || d | e; f\n\n# hi\ng;").expect("should parse");
+        assert_eq!(program.chains.len(), 3);
 
-    #[test]
-    fn parses_chain_and_precedence() {
-        let program = parse("a | b && c || d | e").expect("should parse");
         let chain = &program.chains[0];
-
         assert_eq!(chain.first.commands.len(), 2);
         assert_eq!(chain.rest.len(), 2);
         assert_eq!(chain.rest[0].op, ChainOp::And);
@@ -516,64 +422,12 @@ mod tests {
     }
 
     #[test]
-    fn errors_on_bad_chain() {
-        assert_eq!(
-            parse("a &&"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 2,
-            })
-        );
-        assert_eq!(
-            parse("a && || b"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 5,
-            })
-        );
-        assert_eq!(
-            parse("&& a"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 0,
-            })
-        );
-    }
-
-    #[test]
-    fn parses_multiple_chains() {
-        let program = parse("echo a; echo b\n\n# hi\necho c;").expect("should parse");
-        assert_eq!(program.chains.len(), 3);
-
-        let blank = parse("\n  # only comments\n\n").expect("should parse");
-        assert!(blank.chains.is_empty());
-    }
-
-    #[test]
-    fn errors_on_bad_semicolon() {
-        assert_eq!(
-            parse("; echo a"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 0,
-            })
-        );
-        assert_eq!(
-            parse("echo a;; echo b"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 7,
-            })
-        );
-    }
-
-    #[test]
     fn parses_command_substitution() {
         let program = parse("echo dir=$(ls | sort) $()").expect("should parse");
         let words = &program.chains[0].first.commands[0].words;
 
         assert_eq!(words.len(), 3);
-        assert_eq!(words[1].parts[0], WordPart::Literal(String::from("dir=")));
+        assert_eq!(words[1].parts[0], lit("dir="));
         assert_eq!(
             words[1].parts[1],
             WordPart::CommandSubst(parse("ls | sort").expect("inner"))
@@ -587,27 +441,65 @@ mod tests {
         assert_eq!(
             quoted.chains[0].first.commands[0].words[1].parts,
             vec![WordPart::DoubleQuoted(vec![
-                WordPart::Literal(String::from("in ")),
+                lit("in "),
                 WordPart::CommandSubst(parse(r#"echo "hi""#).expect("inner")),
             ])]
         );
     }
 
     #[test]
-    fn errors_inside_command_substitution() {
-        assert_eq!(
-            parse("echo $(| ls)"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 7,
-            })
-        );
-        assert_eq!(
-            parse("echo $(ls |)"),
-            Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
-                pos: 11,
-            })
-        );
+    fn parse_error_table() {
+        let cases = [
+            (
+                "echo 'unclosed",
+                ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote),
+                5,
+            ),
+            ("| ls", ParseErrorKind::UnexpectedToken, 0),
+            ("> out.txt", ParseErrorKind::UnexpectedToken, 0),
+            ("echo hi >", ParseErrorKind::MissingRedirectTarget, 8),
+            ("echo hi > | sort", ParseErrorKind::MissingRedirectTarget, 8),
+            ("ls |", ParseErrorKind::UnexpectedToken, 3),
+            ("ls |\n", ParseErrorKind::UnexpectedToken, 3),
+            ("ls | | sort", ParseErrorKind::UnexpectedToken, 5),
+            ("a &&", ParseErrorKind::UnexpectedToken, 2),
+            ("a &&\n", ParseErrorKind::UnexpectedToken, 2),
+            ("a && || b", ParseErrorKind::UnexpectedToken, 5),
+            ("&& a", ParseErrorKind::UnexpectedToken, 0),
+            ("; echo a", ParseErrorKind::UnexpectedToken, 0),
+            ("echo a;; echo b", ParseErrorKind::UnexpectedToken, 7),
+            ("echo $(| ls)", ParseErrorKind::UnexpectedToken, 7),
+            ("echo $(ls |)", ParseErrorKind::UnexpectedToken, 11),
+        ];
+
+        for (input, kind, pos) in cases {
+            assert_eq!(
+                parse(input),
+                Err(ParseError { kind, pos }),
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_panics_on_messy_inputs() {
+        let alphabet = [
+            "a", " ", "\t", "\n", "\r\n", "'", "\"", "\\", "$", "${", "}", "$(", ")", "|", "||",
+            "&&", ";", "#", "<", ">", ">>", "2>", "2>&1", "&>", "é", "🚀",
+        ];
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+
+        for case in 0..2000 {
+            let len = (case % 24) + 1;
+            let mut input = String::new();
+
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = (seed >> 33) as usize % alphabet.len();
+                input.push_str(alphabet[idx]);
+            }
+
+            let _ = parse(&input);
+        }
     }
 }
