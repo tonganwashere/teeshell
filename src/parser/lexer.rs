@@ -54,6 +54,7 @@ pub enum LexErrorKind {
     InvalidVariable,
     UnterminatedSubst,
     NestingTooDeep,
+    InvalidRedirect,
 }
 
 pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
@@ -73,9 +74,10 @@ fn lex_tokens(
 ) -> Result<usize, LexError> {
     let mut pos = start;
     let in_subst = subst_open.is_some();
+    let mut paren_depth = 0;
 
     while let Some(ch) = next_char(input, pos) {
-        if in_subst && ch == ')' {
+        if in_subst && paren_depth == 0 && ch == ')' {
             tokens.push(Token {
                 kind: TokenKind::SubstEnd,
                 start: pos,
@@ -112,13 +114,16 @@ fn lex_tokens(
             read_single_quoted(input, pos)?
         } else if ch == '$' {
             read_dollar(input, pos)?
-        } else if let Some(redir) = read_fd_redirect(input, pos, at_boundary) {
+        } else if let Some(redir) =
+            read_fd_redirect(input, pos, at_boundary, in_subst, paren_depth)?
+        {
             redir
         } else if let Some(op) = read_operator(input, pos) {
             op
         } else {
-            read_word(input, pos, in_subst)?
+            read_word(input, pos, in_subst, &mut paren_depth)?
         };
+
         pos = token.end;
         tokens.push(token);
     }
@@ -167,6 +172,7 @@ fn read_comment(input: &str, start: usize) -> Token {
         if ch == '\n' || input[pos..].starts_with("\r\n") {
             break;
         }
+
         pos += ch.len_utf8();
     }
 
@@ -177,28 +183,58 @@ fn read_comment(input: &str, start: usize) -> Token {
     }
 }
 
-fn read_fd_redirect(input: &str, start: usize, at_boundary: bool) -> Option<Token> {
+fn read_fd_redirect(
+    input: &str,
+    start: usize,
+    at_boundary: bool,
+    in_subst: bool,
+    paren_depth: usize,
+) -> Result<Option<Token>, LexError> {
     if !at_boundary {
-        return None;
+        return Ok(None);
     }
 
     let rest = &input[start..];
 
-    let (kind, len) = if rest.starts_with("2>&1") {
-        (RedirectKind::ErrToOut, 4)
-    } else if rest.starts_with("2>>") {
+    if rest.starts_with("2>&1") {
+        if !is_err_to_out_end(input, start + 4, in_subst, paren_depth) {
+            return Err(LexError {
+                kind: LexErrorKind::InvalidRedirect,
+                pos: start,
+            });
+        }
+
+        return Ok(Some(Token {
+            kind: TokenKind::Redirect(RedirectKind::ErrToOut),
+            start,
+            end: start + 4,
+        }));
+    }
+
+    let (kind, len) = if rest.starts_with("2>>") {
         (RedirectKind::ErrAppend, 3)
     } else if rest.starts_with("2>") {
         (RedirectKind::Err, 2)
     } else {
-        return None;
+        return Ok(None);
     };
 
-    Some(Token {
+    Ok(Some(Token {
         kind: TokenKind::Redirect(kind),
         start,
         end: start + len,
-    })
+    }))
+}
+
+fn is_err_to_out_end(input: &str, pos: usize, in_subst: bool, paren_depth: usize) -> bool {
+    match next_char(input, pos) {
+        None => true,
+        Some(ch) => {
+            is_space(ch)
+                || (in_subst && paren_depth == 0 && ch == ')')
+                || read_operator(input, pos).is_some()
+        }
+    }
 }
 
 fn read_operator(input: &str, start: usize) -> Option<Token> {
@@ -245,6 +281,7 @@ fn read_space(input: &str, start: usize) -> Token {
         if !is_space(ch) {
             break;
         }
+
         pos += ch.len_utf8();
     }
 
@@ -367,6 +404,7 @@ fn read_var_name_end(input: &str, start: usize) -> usize {
         if !is_var_char(ch) {
             break;
         }
+
         pos += ch.len_utf8();
     }
 
@@ -505,7 +543,12 @@ fn read_double_quote_escape(input: &str, start: usize, text: &mut String) -> usi
     }
 }
 
-fn read_word(input: &str, start: usize, in_subst: bool) -> Result<Token, LexError> {
+fn read_word(
+    input: &str,
+    start: usize,
+    in_subst: bool,
+    paren_depth: &mut usize,
+) -> Result<Token, LexError> {
     let mut pos = start;
     let mut word = String::new();
 
@@ -539,10 +582,18 @@ fn read_word(input: &str, start: usize, in_subst: bool) -> Result<Token, LexErro
             || ch == '\''
             || ch == '"'
             || ch == '$'
-            || (in_subst && ch == ')')
+            || (in_subst && ch == ')' && *paren_depth == 0)
             || read_operator(input, pos).is_some()
         {
             break;
+        }
+
+        if in_subst {
+            if ch == '(' {
+                *paren_depth += 1;
+            } else if ch == ')' {
+                *paren_depth -= 1;
+            }
         }
 
         word.push(ch);
@@ -727,6 +778,32 @@ mod tests {
                 Space,
                 Redirect(RedirectKind::ErrToOut),
             ]
+        );
+    }
+
+    #[test]
+    fn errors_on_invalid_err_to_out() {
+        assert_eq!(
+            kinds("cmd 2>&1|sort; $(cmd 2>&1)"),
+            vec![
+                w("cmd"),
+                Space,
+                Redirect(RedirectKind::ErrToOut),
+                Pipe,
+                w("sort"),
+                Semi,
+                Space,
+                SubstStart,
+                w("cmd"),
+                Space,
+                Redirect(RedirectKind::ErrToOut),
+                SubstEnd,
+            ]
+        );
+        assert_eq!(lex("echo hi 2>&10"), err(LexErrorKind::InvalidRedirect, 8));
+        assert_eq!(
+            lex("echo hi 2>&1foo"),
+            err(LexErrorKind::InvalidRedirect, 8)
         );
     }
 
@@ -969,6 +1046,34 @@ mod tests {
                 SubstEnd,
             ]
         );
+        assert_eq!(
+            kinds("$(echo (a)) $(echo (a b)) $(echo ($(pwd)))"),
+            vec![
+                SubstStart,
+                w("echo"),
+                Space,
+                w("(a)"),
+                SubstEnd,
+                Space,
+                SubstStart,
+                w("echo"),
+                Space,
+                w("(a"),
+                Space,
+                w("b)"),
+                SubstEnd,
+                Space,
+                SubstStart,
+                w("echo"),
+                Space,
+                w("("),
+                SubstStart,
+                w("pwd"),
+                SubstEnd,
+                w(")"),
+                SubstEnd,
+            ]
+        );
     }
 
     #[test]
@@ -978,6 +1083,7 @@ mod tests {
             lex("$(echo $(pwd)"),
             err(LexErrorKind::UnterminatedSubst, 0)
         );
+        assert_eq!(lex("$(echo ()"), err(LexErrorKind::UnterminatedSubst, 0));
     }
 
     #[test]
