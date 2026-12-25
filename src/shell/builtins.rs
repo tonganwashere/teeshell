@@ -28,6 +28,10 @@ impl BuiltinResult {
     }
 }
 
+pub fn is_builtin(name: &str) -> bool {
+    matches!(name, "cd" | "set" | "export" | "unset" | "exit")
+}
+
 pub fn run_builtin(
     name: &str,
     args: &[String],
