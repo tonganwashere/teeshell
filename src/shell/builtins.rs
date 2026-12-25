@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
 use crate::shell::variables::{Value, VarError, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,14 +28,78 @@ impl BuiltinResult {
     }
 }
 
-pub fn run_builtin(name: &str, args: &[String], vars: &mut Vars) -> Option<BuiltinResult> {
+pub fn run_builtin(
+    name: &str,
+    args: &[String],
+    vars: &mut Vars,
+    cwd: &mut PathBuf,
+) -> Option<BuiltinResult> {
     match name {
+        "cd" => Some(builtin_cd(args, vars, cwd)),
         "set" => Some(builtin_set(args, vars)),
         "export" => Some(builtin_export(args, vars)),
         "unset" => Some(builtin_unset(args, vars)),
         "exit" => Some(builtin_exit(args, vars)),
         _ => None,
     }
+}
+
+fn builtin_cd(args: &[String], vars: &Vars, cwd: &mut PathBuf) -> BuiltinResult {
+    let raw = match args {
+        [] => match home_dir(vars) {
+            Some(home) => home,
+            None => return BuiltinResult::err(String::from("cd: HOME not set\n")),
+        },
+        [path] => path.clone(),
+        _ => return BuiltinResult::err(String::from("cd: too many arguments\n")),
+    };
+
+    if raw.is_empty() {
+        return BuiltinResult::err(String::from("cd: empty path\n"));
+    }
+
+    let candidate = if Path::new(&raw).is_absolute() {
+        PathBuf::from(&raw)
+    } else {
+        cwd.join(&raw)
+    };
+
+    match fs::metadata(&candidate) {
+        Ok(meta) if meta.is_dir() => {
+            *cwd = clean_path(&candidate);
+            BuiltinResult::ok()
+        }
+        Ok(_) => BuiltinResult::err(format!("cd: not a directory: {raw}\n")),
+        Err(err) => BuiltinResult::err(format!("cd: {raw}: {err}\n")),
+    }
+}
+
+fn home_dir(vars: &Vars) -> Option<String> {
+    if let Some(value) = vars.get("HOME") {
+        return Some(value.to_joined());
+    }
+
+    if let Some(value) = vars.get("USERPROFILE") {
+        return Some(value.to_joined());
+    }
+
+    None
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(part.as_os_str()),
+        }
+    }
+
+    out
 }
 
 fn builtin_set(args: &[String], vars: &mut Vars) -> BuiltinResult {
@@ -120,21 +187,26 @@ mod tests {
     #[test]
     fn runs_set_and_unset() {
         let mut vars = Vars::new();
+        let mut cwd = PathBuf::from(".");
 
-        let res = run_builtin("set", &args(&["name", "Tongan"]), &mut vars).expect("builtin");
+        let res =
+            run_builtin("set", &args(&["name", "Tongan"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert_eq!(vars.get("name"), Some(Value::Text(String::from("Tongan"))));
 
-        let res = run_builtin("set", &args(&["nums", "1", "2"]), &mut vars).expect("builtin");
+        let res =
+            run_builtin("set", &args(&["nums", "1", "2"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert_eq!(vars.get("nums"), Some(Value::List(args(&["1", "2"]))));
 
-        let res = run_builtin("unset", &args(&["name", "nums"]), &mut vars).expect("builtin");
+        let res =
+            run_builtin("unset", &args(&["name", "nums"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert_eq!(vars.get("name"), None);
         assert_eq!(vars.get("nums"), None);
 
-        let bad = run_builtin("set", &args(&["status", "5"]), &mut vars).expect("builtin");
+        let bad =
+            run_builtin("set", &args(&["status", "5"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(bad.status, 1);
         assert!(bad.stderr.contains("read-only"));
     }
@@ -142,19 +214,22 @@ mod tests {
     #[test]
     fn runs_export() {
         let mut vars = Vars::new();
+        let mut cwd = PathBuf::from(".");
 
-        let res = run_builtin("export", &args(&["APP", "teesh"]), &mut vars).expect("builtin");
+        let res =
+            run_builtin("export", &args(&["APP", "teesh"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert!(vars.is_exported("APP"));
         assert_eq!(vars.get("APP"), Some(Value::Text(String::from("teesh"))));
 
         vars.set("LOCAL", Value::Text(String::from("1")))
             .expect("valid");
-        let res = run_builtin("export", &args(&["LOCAL"]), &mut vars).expect("builtin");
+        let res = run_builtin("export", &args(&["LOCAL"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert!(vars.is_exported("LOCAL"));
 
-        let bad = run_builtin("export", &args(&["1bad", "x"]), &mut vars).expect("builtin");
+        let bad =
+            run_builtin("export", &args(&["1bad", "x"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(bad.status, 1);
         assert!(bad.stderr.contains("invalid variable name"));
     }
@@ -162,26 +237,62 @@ mod tests {
     #[test]
     fn runs_exit() {
         let mut vars = Vars::new();
+        let mut cwd = PathBuf::from(".");
         vars.set_status(4);
 
-        let res = run_builtin("exit", &[], &mut vars).expect("builtin");
+        let res = run_builtin("exit", &[], &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.should_exit, Some(4));
 
-        let res = run_builtin("exit", &args(&["0"]), &mut vars).expect("builtin");
+        let res = run_builtin("exit", &args(&["0"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.should_exit, Some(0));
 
-        let bad = run_builtin("exit", &args(&["abc"]), &mut vars).expect("builtin");
+        let bad = run_builtin("exit", &args(&["abc"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(bad.status, 1);
         assert_eq!(bad.should_exit, None);
 
-        let extra = run_builtin("exit", &args(&["1", "2"]), &mut vars).expect("builtin");
+        let extra = run_builtin("exit", &args(&["1", "2"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(extra.status, 1);
         assert_eq!(extra.should_exit, None);
     }
 
     #[test]
+    fn runs_cd() {
+        let mut vars = Vars::new();
+        let temp = std::env::temp_dir();
+        let mut cwd = std::env::current_dir().expect("current dir");
+
+        let temp_str = temp.to_string_lossy().into_owned();
+        let res = run_builtin("cd", &args(&[&temp_str]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(cwd, clean_path(&temp));
+
+        let missing = run_builtin(
+            "cd",
+            &args(&["definitely_missing_dir_xyz"]),
+            &mut vars,
+            &mut cwd,
+        )
+        .expect("builtin");
+        assert_eq!(missing.status, 1);
+        assert_eq!(cwd, clean_path(&temp));
+
+        let no_home = run_builtin("cd", &[], &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(no_home.status, 1);
+
+        vars.set("HOME", Value::Text(temp_str.clone()))
+            .expect("valid");
+        let home = run_builtin("cd", &[], &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(home.status, 0);
+        assert_eq!(cwd, clean_path(&temp));
+
+        let extra = run_builtin("cd", &args(&["a", "b"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(extra.status, 1);
+    }
+
+    #[test]
     fn returns_none_for_external_command() {
         let mut vars = Vars::new();
-        assert_eq!(run_builtin("ls", &[], &mut vars), None);
+        let mut cwd = PathBuf::from(".");
+        assert_eq!(run_builtin("ls", &[], &mut vars, &mut cwd), None);
     }
 }
