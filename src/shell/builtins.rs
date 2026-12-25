@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::shell::variables::{Value, VarError, Vars};
 
@@ -44,11 +44,11 @@ pub fn run_builtin(
     }
 }
 
-fn builtin_cd(args: &[String], vars: &Vars, cwd: &mut PathBuf) -> BuiltinResult {
+fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinResult {
     let raw = match args {
         [] => match home_dir(vars) {
             Some(home) => home,
-            None => return BuiltinResult::err(String::from("cd: HOME not set\n")),
+            None => return BuiltinResult::err(String::from("cd: home directory not set\n")),
         },
         [path] => path.clone(),
         _ => return BuiltinResult::err(String::from("cd: too many arguments\n")),
@@ -58,48 +58,73 @@ fn builtin_cd(args: &[String], vars: &Vars, cwd: &mut PathBuf) -> BuiltinResult 
         return BuiltinResult::err(String::from("cd: empty path\n"));
     }
 
-    let candidate = if Path::new(&raw).is_absolute() {
-        PathBuf::from(&raw)
-    } else {
-        cwd.join(&raw)
+    let next = match resolve_dir(cwd, &raw) {
+        Ok(path) => path,
+        Err(msg) => return BuiltinResult::err(msg),
     };
 
-    match fs::metadata(&candidate) {
-        Ok(meta) if meta.is_dir() => {
-            *cwd = clean_path(&candidate);
-            BuiltinResult::ok()
-        }
-        Ok(_) => BuiltinResult::err(format!("cd: not a directory: {raw}\n")),
-        Err(err) => BuiltinResult::err(format!("cd: {raw}: {err}\n")),
+    let _ = vars.export(
+        "PWD",
+        Some(Value::Text(next.to_string_lossy().into_owned())),
+    );
+    *cwd = next;
+    BuiltinResult::ok()
+}
+
+fn resolve_dir(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+    let candidate = cwd.join(raw);
+
+    let meta = match fs::metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) => return Err(format!("cd: {raw}: {err}\n")),
+    };
+
+    if !meta.is_dir() {
+        return Err(format!("cd: not a directory: {raw}\n"));
     }
+
+    // verify +x traversal permission on unix
+    if let Err(err) = fs::metadata(candidate.join(".")) {
+        return Err(format!("cd: {raw}: {err}\n"));
+    }
+
+    let canonical = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(err) => return Err(format!("cd: {raw}: {err}\n")),
+    };
+
+    Ok(strip_verbatim_prefix(canonical))
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(text) = path.to_str()
+        && let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn home_dir(vars: &Vars) -> Option<String> {
-    if let Some(value) = vars.get("HOME") {
-        return Some(value.to_joined());
-    }
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(value) = vars.get(key) {
+            let path = value.to_joined();
 
-    if let Some(value) = vars.get("USERPROFILE") {
-        return Some(value.to_joined());
-    }
-
-    None
-}
-
-fn clean_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+            if !path.is_empty() {
+                return Some(path);
             }
-            _ => out.push(part.as_os_str()),
         }
     }
 
-    out
+    None
 }
 
 fn builtin_set(args: &[String], vars: &mut Vars) -> BuiltinResult {
@@ -174,6 +199,23 @@ fn var_error_msg(cmd: &str, name: &str, err: VarError) -> String {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let path = std::env::temp_dir().join(format!("teesh_cd_{}_{name}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            let canonical = strip_verbatim_prefix(fs::canonicalize(&path).expect("canonicalize"));
+            TempDir(canonical)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn args(items: &[&str]) -> Vec<String> {
         let mut out = Vec::new();
 
@@ -198,6 +240,10 @@ mod tests {
             run_builtin("set", &args(&["nums", "1", "2"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
         assert_eq!(vars.get("nums"), Some(Value::List(args(&["1", "2"]))));
+
+        let res = run_builtin("set", &args(&["empty"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(vars.get("empty"), Some(Value::List(Vec::new())));
 
         let res =
             run_builtin("unset", &args(&["name", "nums"]), &mut vars, &mut cwd).expect("builtin");
@@ -257,36 +303,88 @@ mod tests {
 
     #[test]
     fn runs_cd() {
-        let mut vars = Vars::new();
-        let temp = std::env::temp_dir();
-        let mut cwd = std::env::current_dir().expect("current dir");
+        let dir = TempDir::new("basic");
+        let sub = dir.0.join("sub");
+        let file = dir.0.join("note.txt");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::write(&file, "hi").expect("write file");
 
-        let temp_str = temp.to_string_lossy().into_owned();
-        let res = run_builtin("cd", &args(&[&temp_str]), &mut vars, &mut cwd).expect("builtin");
+        let mut vars = Vars::new();
+        let mut cwd = std::env::current_dir().expect("current dir");
+        let root_str = dir.0.to_string_lossy().into_owned();
+
+        let res = run_builtin("cd", &args(&[&root_str]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(res.status, 0);
-        assert_eq!(cwd, clean_path(&temp));
+        assert_eq!(cwd, dir.0);
+        assert_eq!(vars.get("PWD"), Some(Value::Text(root_str.clone())));
+        assert!(vars.is_exported("PWD"));
+
+        let res = run_builtin("cd", &args(&["sub"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(cwd, sub);
+
+        let res = run_builtin("cd", &args(&[".."]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(cwd, dir.0);
+
+        let not_dir =
+            run_builtin("cd", &args(&["note.txt"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(not_dir.status, 1);
+        assert!(not_dir.stderr.contains("not a directory"));
+        assert_eq!(cwd, dir.0);
 
         let missing = run_builtin(
             "cd",
-            &args(&["definitely_missing_dir_xyz"]),
+            &args(&["definitely_missing_dir_xyz/.."]),
             &mut vars,
             &mut cwd,
         )
         .expect("builtin");
         assert_eq!(missing.status, 1);
-        assert_eq!(cwd, clean_path(&temp));
+        assert_eq!(cwd, dir.0);
+
+        let empty = run_builtin("cd", &args(&[""]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(empty.status, 1);
+        assert!(empty.stderr.contains("empty path"));
 
         let no_home = run_builtin("cd", &[], &mut vars, &mut cwd).expect("builtin");
         assert_eq!(no_home.status, 1);
 
-        vars.set("HOME", Value::Text(temp_str.clone()))
-            .expect("valid");
+        vars.set("HOME", Value::Text(String::new())).expect("valid");
+        vars.set(
+            "USERPROFILE",
+            Value::Text(sub.to_string_lossy().into_owned()),
+        )
+        .expect("valid");
         let home = run_builtin("cd", &[], &mut vars, &mut cwd).expect("builtin");
         assert_eq!(home.status, 0);
-        assert_eq!(cwd, clean_path(&temp));
+        assert_eq!(cwd, sub);
 
         let extra = run_builtin("cd", &args(&["a", "b"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(extra.status, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_cd_through_symlink_and_parent() {
+        let dir = TempDir::new("symlink");
+        let child = dir.0.join("real/child");
+        let sibling = dir.0.join("real/sibling");
+        let link = dir.0.join("link");
+        fs::create_dir_all(&child).expect("create child");
+        fs::create_dir_all(&sibling).expect("create sibling");
+        std::os::unix::fs::symlink(&child, &link).expect("create symlink");
+
+        let mut vars = Vars::new();
+        let mut cwd = dir.0.clone();
+
+        let res = run_builtin("cd", &args(&["link"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(cwd, child);
+
+        let res = run_builtin("cd", &args(&["../sibling"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(res.status, 0);
+        assert_eq!(cwd, sibling);
     }
 
     #[test]
