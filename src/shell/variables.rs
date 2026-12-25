@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -24,9 +25,13 @@ impl Value {
     }
 
     pub fn to_joined(&self) -> String {
+        self.join_with(" ")
+    }
+
+    pub fn join_with(&self, sep: &str) -> String {
         match self {
             Value::Text(text) => text.clone(),
-            Value::List(items) => items.join(" "),
+            Value::List(items) => items.join(sep),
         }
     }
 }
@@ -52,15 +57,28 @@ impl Vars {
     pub fn from_env() -> Vars {
         let mut vars = Vars::new();
 
-        for (key, value) in env::vars() {
-            if key == "status" {
-                continue;
-            }
-            vars.values.insert(key.clone(), Value::Text(value));
-            vars.exported.insert(key);
+        for (raw_key, raw_value) in env::vars_os() {
+            vars.load_os_entry(raw_key, raw_value);
         }
 
         vars
+    }
+
+    fn load_os_entry(&mut self, raw_key: OsString, raw_value: OsString) {
+        let Ok(key) = raw_key.into_string() else {
+            return;
+        };
+
+        if key == "status" {
+            return;
+        }
+
+        let Ok(value) = raw_value.into_string() else {
+            return;
+        };
+
+        self.values.insert(key.clone(), Value::Text(value));
+        self.exported.insert(key);
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -104,7 +122,7 @@ impl Vars {
 
         for name in &self.exported {
             if let Some(value) = self.values.get(name) {
-                out.insert(name.clone(), value.to_joined());
+                out.insert(name.clone(), value.join_with(export_separator(name)));
             }
         }
 
@@ -120,12 +138,29 @@ impl Vars {
     }
 }
 
+fn export_separator(name: &str) -> &'static str {
+    if is_path_var(name) {
+        if cfg!(windows) { ";" } else { ":" }
+    } else {
+        " "
+    }
+}
+
+fn is_path_var(name: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("PATH")
+    } else {
+        name == "PATH"
+    }
+}
+
 fn validate_name(name: &str) -> Result<(), VarError> {
     if name == "status" {
         return Err(VarError::ReadOnly);
     }
 
     let mut chars = name.chars();
+
     match chars.next() {
         Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => {}
         _ => return Err(VarError::InvalidName),
@@ -216,17 +251,58 @@ mod tests {
             .expect("valid");
         vars.export("ITEMS", Some(Value::List(vec![s("a"), s("b")])))
             .expect("valid");
+        vars.export("PATH", Some(Value::List(vec![s("/my/bin"), s("/usr/bin")])))
+            .expect("valid");
+        vars.export("LATER", None).expect("valid");
 
         assert!(!vars.is_exported("local_only"));
         assert!(vars.is_exported("APP_ENV"));
+        assert!(vars.is_exported("LATER"));
 
         let env = vars.exported_env();
+        let expected_path = if cfg!(windows) {
+            s("/my/bin;/usr/bin")
+        } else {
+            s("/my/bin:/usr/bin")
+        };
         assert_eq!(env.get("local_only"), None);
         assert_eq!(env.get("APP_ENV"), Some(&s("dev")));
         assert_eq!(env.get("ITEMS"), Some(&s("a b")));
+        assert_eq!(env.get("PATH"), Some(&expected_path));
+        assert_eq!(env.get("LATER"), None);
+
+        vars.set("LATER", Value::Text(s("ready"))).expect("valid");
+        assert_eq!(vars.exported_env().get("LATER"), Some(&s("ready")));
 
         vars.unset("APP_ENV").expect("valid");
         assert!(!vars.is_exported("APP_ENV"));
         assert_eq!(vars.exported_env().get("APP_ENV"), None);
+    }
+
+    #[test]
+    fn loads_from_env_and_skips_status_and_invalid_utf8() {
+        let from_os = Vars::from_env();
+        assert!(!from_os.is_exported("status"));
+
+        let mut vars = Vars::new();
+        vars.load_os_entry(OsString::from("APP"), OsString::from("teesh"));
+        vars.load_os_entry(OsString::from("status"), OsString::from("99"));
+
+        assert_eq!(vars.get("APP"), Some(Value::Text(s("teesh"))));
+        assert!(vars.is_exported("APP"));
+        assert_eq!(vars.status(), 0);
+        assert!(!vars.is_exported("status"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            let bad = OsString::from_vec(vec![0xff, 0xfe]);
+            vars.load_os_entry(bad.clone(), OsString::from("value"));
+            vars.load_os_entry(OsString::from("BAD_VAL"), bad);
+
+            assert_eq!(vars.get("BAD_VAL"), None);
+            assert!(!vars.is_exported("BAD_VAL"));
+        }
     }
 }
