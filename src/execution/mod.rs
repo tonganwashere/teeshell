@@ -1,9 +1,10 @@
+pub mod pipeline;
 pub mod redirection;
 
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExecError {
@@ -50,18 +51,18 @@ impl CommandIo {
     }
 }
 
-pub fn run_command(
+pub fn spawn_command(
     program: &str,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
     io: CommandIo,
-) -> Result<i32, ExecError> {
+) -> Result<Child, ExecError> {
     if program.is_empty() {
         return Err(ExecError::NotFound(String::new()));
     }
 
-    let status = Command::new(program)
+    let spawned = Command::new(program)
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -69,13 +70,28 @@ pub fn run_command(
         .stdin(io.stdin)
         .stdout(io.stdout)
         .stderr(io.stderr)
-        .status();
+        .spawn();
 
-    match status {
-        Ok(status) => Ok(exit_code(status)),
+    match spawned {
+        Ok(child) => Ok(child),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             Err(ExecError::NotFound(String::from(program)))
         }
+        Err(err) => Err(ExecError::Spawn(err.to_string())),
+    }
+}
+
+pub fn run_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    io: CommandIo,
+) -> Result<i32, ExecError> {
+    let mut child = spawn_command(program, args, cwd, env, io)?;
+
+    match child.wait() {
+        Ok(status) => Ok(exit_code(status)),
         Err(err) => Err(ExecError::Spawn(err.to_string())),
     }
 }
