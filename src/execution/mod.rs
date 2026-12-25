@@ -1,3 +1,5 @@
+pub mod redirection;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -9,6 +11,21 @@ pub enum ExecError {
     Spawn(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoMode {
+    Inherit,
+    Null,
+}
+
+impl IoMode {
+    pub fn to_stdio(self) -> Stdio {
+        match self {
+            IoMode::Inherit => Stdio::inherit(),
+            IoMode::Null => Stdio::null(),
+        }
+    }
+}
+
 pub struct CommandIo {
     pub stdin: Stdio,
     pub stdout: Stdio,
@@ -16,20 +33,20 @@ pub struct CommandIo {
 }
 
 impl CommandIo {
-    pub fn inherit() -> CommandIo {
+    pub fn from_mode(mode: IoMode) -> CommandIo {
         CommandIo {
-            stdin: Stdio::inherit(),
-            stdout: Stdio::inherit(),
-            stderr: Stdio::inherit(),
+            stdin: mode.to_stdio(),
+            stdout: mode.to_stdio(),
+            stderr: mode.to_stdio(),
         }
     }
 
+    pub fn inherit() -> CommandIo {
+        CommandIo::from_mode(IoMode::Inherit)
+    }
+
     pub fn null() -> CommandIo {
-        CommandIo {
-            stdin: Stdio::null(),
-            stdout: Stdio::null(),
-            stderr: Stdio::null(),
-        }
+        CommandIo::from_mode(IoMode::Null)
     }
 }
 
@@ -71,6 +88,7 @@ pub fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
+
         if let Some(sig) = status.signal() {
             return 128 + sig;
         }
@@ -105,6 +123,7 @@ mod tests {
             &env,
             CommandIo::null(),
         );
+
         match fail {
             Ok(code) => assert_ne!(code, 0),
             Err(err) => panic!("expected non-zero exit code, got {err:?}"),
