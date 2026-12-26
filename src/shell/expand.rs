@@ -1,4 +1,4 @@
-use crate::parser::ast::{Word, WordPart};
+use crate::parser::ast::{Program, Word, WordPart};
 use crate::shell::variables::{Value, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7,41 +7,65 @@ pub enum ExpandError {
 }
 
 pub fn expand_word(word: &Word, vars: &Vars) -> Result<Vec<String>, ExpandError> {
-    if let [WordPart::Var(name)] = word.parts.as_slice() {
-        return match vars.get(name) {
-            Some(value) => Ok(value.to_args()),
-            None => Ok(Vec::new()),
-        };
-    }
+    expand_word_with(word, vars, &mut |_| {
+        Err(String::from("command substitution unavailable"))
+    })
+}
 
+pub fn expand_word_with(
+    word: &Word,
+    vars: &Vars,
+    run_subst: &mut dyn FnMut(&Program) -> Result<String, String>,
+) -> Result<Vec<String>, ExpandError> {
     let mut results = vec![String::new()];
+    let mut has_value = false;
 
     for part in &word.parts {
         match part {
-            WordPart::Literal(text) => append_all(&mut results, text),
+            WordPart::Literal(text) => {
+                has_value = true;
+                append_all(&mut results, text);
+            }
             WordPart::DoubleQuoted(inner) => {
-                let text = expand_double_quoted(inner, vars)?;
+                has_value = true;
+                let text = expand_double_quoted(inner, vars, run_subst)?;
                 append_all(&mut results, &text);
             }
             WordPart::Var(name) => match vars.get(name) {
-                Some(Value::Text(text)) => append_all(&mut results, &text),
+                Some(Value::Text(text)) => {
+                    has_value = true;
+                    append_all(&mut results, &text);
+                }
                 Some(Value::List(items)) if !items.is_empty() => {
+                    has_value = true;
                     results = multiply(&results, &items);
                 }
                 _ => {}
             },
-            WordPart::CommandSubst(_) => {
-                return Err(ExpandError::CommandSubst(String::from(
-                    "command substitution unavailable",
-                )));
+            WordPart::CommandSubst(program) => {
+                let output = run_subst(program).map_err(ExpandError::CommandSubst)?;
+                let lines = split_subst_lines(&output);
+
+                if !lines.is_empty() {
+                    has_value = true;
+                    results = multiply(&results, &lines);
+                }
             }
         }
+    }
+
+    if !has_value {
+        return Ok(Vec::new());
     }
 
     Ok(results)
 }
 
-fn expand_double_quoted(parts: &[WordPart], vars: &Vars) -> Result<String, ExpandError> {
+fn expand_double_quoted(
+    parts: &[WordPart],
+    vars: &Vars,
+    run_subst: &mut dyn FnMut(&Program) -> Result<String, String>,
+) -> Result<String, ExpandError> {
     let mut out = String::new();
 
     for part in parts {
@@ -53,17 +77,45 @@ fn expand_double_quoted(parts: &[WordPart], vars: &Vars) -> Result<String, Expan
                 }
             }
             WordPart::DoubleQuoted(inner) => {
-                out.push_str(&expand_double_quoted(inner, vars)?);
+                out.push_str(&expand_double_quoted(inner, vars, run_subst)?);
             }
-            WordPart::CommandSubst(_) => {
-                return Err(ExpandError::CommandSubst(String::from(
-                    "command substitution unavailable",
-                )));
+            WordPart::CommandSubst(program) => {
+                let output = run_subst(program).map_err(ExpandError::CommandSubst)?;
+                out.push_str(strip_trailing_newlines(&output));
             }
         }
     }
 
     Ok(out)
+}
+
+fn split_subst_lines(output: &str) -> Vec<String> {
+    let trimmed = strip_trailing_newlines(output);
+
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines = Vec::new();
+
+    for line in trimmed.split('\n') {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        lines.push(String::from(clean));
+    }
+
+    lines
+}
+
+fn strip_trailing_newlines(mut text: &str) -> &str {
+    loop {
+        if let Some(stripped) = text.strip_suffix("\r\n") {
+            text = stripped;
+        } else if let Some(stripped) = text.strip_suffix('\n') {
+            text = stripped;
+        } else {
+            return text;
+        }
+    }
 }
 
 fn append_all(results: &mut [String], suffix: &str) {
@@ -101,6 +153,19 @@ mod tests {
         out
     }
 
+    fn expand_with_output(input: &str, vars: &Vars, output: &str) -> Vec<String> {
+        let program = parse(input).expect("should parse");
+        let mut out = Vec::new();
+
+        for word in &program.chains[0].first.commands[0].words {
+            let expanded = expand_word_with(word, vars, &mut |_| Ok(String::from(output)))
+                .expect("should expand");
+            out.extend(expanded);
+        }
+
+        out
+    }
+
     #[test]
     fn expands_literals_and_quotes() {
         let vars = Vars::new();
@@ -124,14 +189,15 @@ mod tests {
             ]),
         )
         .expect("valid");
+        vars.set("empty", Value::List(Vec::new())).expect("valid");
         vars.set_status(7);
 
         assert_eq!(
             expand_all(
-                r#"echo $greeting $nums "$nums" $missing "$missing" $status"#,
+                r#"echo $greeting $nums "$nums" $missing $missing$missing $empty $empty$empty "$empty" "$missing" $status"#,
                 &vars
             ),
-            vec!["echo", "hello world", "1", "2", "3", "1 2 3", "", "7"]
+            vec!["echo", "hello world", "1", "2", "3", "1 2 3", "", "", "7"]
         );
     }
 
@@ -145,10 +211,11 @@ mod tests {
             Value::List(vec![String::from("1"), String::from("2")]),
         )
         .expect("valid");
+        vars.set("empty", Value::List(Vec::new())).expect("valid");
 
         assert_eq!(
             expand_all(
-                r#"echo ${file}_2 "Hi, $file!" img_${nums}.png pre_$missing"#,
+                r#"echo ${file}_2 "Hi, $file!" img_${nums}.png pre_$missing pre_$empty"#,
                 &vars
             ),
             vec![
@@ -157,8 +224,35 @@ mod tests {
                 "Hi, log!",
                 "img_1.png",
                 "img_2.png",
+                "pre_",
                 "pre_"
             ]
+        );
+    }
+
+    #[test]
+    fn expands_command_substitution_lines_and_quotes() {
+        let vars = Vars::new();
+
+        assert_eq!(
+            expand_with_output(
+                r#"echo $(cmd) "$(cmd)" pre_$(cmd).txt"#,
+                &vars,
+                "my file\r\nsecond line\r\n\n"
+            ),
+            vec![
+                "echo",
+                "my file",
+                "second line",
+                "my file\r\nsecond line",
+                "pre_my file.txt",
+                "pre_second line.txt"
+            ]
+        );
+
+        assert_eq!(
+            expand_with_output(r#"echo $(cmd) "$(cmd)" pre_$(cmd)"#, &vars, "\n\n"),
+            vec!["echo", "", "pre_"]
         );
     }
 

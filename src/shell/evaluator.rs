@@ -1,12 +1,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use crate::execution::pipeline::{PipelineError, PipelineStage, run_pipeline};
+use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
 use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
-use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect};
+use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Word};
 use crate::shell::builtins::{is_builtin, run_builtin};
-use crate::shell::expand::{ExpandError, expand_word};
+use crate::shell::expand::{ExpandError, expand_word_with};
 use crate::shell::variables::{Value, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -14,6 +14,16 @@ pub struct EvalOutcome {
     pub status: i32,
     pub should_exit: Option<i32>,
     pub stderr: String,
+}
+
+struct EvalContext {
+    outcome: EvalOutcome,
+    stdout: Option<String>,
+}
+
+struct CaptureResult {
+    stdout: String,
+    stderr: String,
 }
 
 pub struct Shell {
@@ -54,61 +64,86 @@ impl Shell {
     }
 
     pub fn eval_program(&mut self, program: &Program) -> EvalOutcome {
-        let mut outcome = EvalOutcome {
-            status: self.vars.status(),
-            should_exit: None,
-            stderr: String::new(),
+        let mut ctx = EvalContext {
+            outcome: EvalOutcome {
+                status: self.vars.status(),
+                should_exit: None,
+                stderr: String::new(),
+            },
+            stdout: None,
         };
 
-        for chain in &program.chains {
-            self.eval_chain(chain, &mut outcome);
+        self.run_program(program, &mut ctx);
+        ctx.outcome
+    }
 
-            if outcome.should_exit.is_some() {
+    fn capture_program(&self, program: &Program) -> CaptureResult {
+        let mut sub = Shell::with_state(self.vars.clone(), self.cwd.clone(), self.io_mode);
+        let mut ctx = EvalContext {
+            outcome: EvalOutcome {
+                status: sub.vars.status(),
+                should_exit: None,
+                stderr: String::new(),
+            },
+            stdout: Some(String::new()),
+        };
+
+        sub.run_program(program, &mut ctx);
+
+        CaptureResult {
+            stdout: ctx.stdout.unwrap_or_default(),
+            stderr: ctx.outcome.stderr,
+        }
+    }
+
+    fn run_program(&mut self, program: &Program, ctx: &mut EvalContext) {
+        for chain in &program.chains {
+            self.eval_chain(chain, ctx);
+
+            if ctx.outcome.should_exit.is_some() {
                 break;
             }
         }
-
-        outcome
     }
 
-    fn eval_chain(&mut self, chain: &Chain, outcome: &mut EvalOutcome) {
-        self.eval_pipeline(&chain.first, outcome);
+    fn eval_chain(&mut self, chain: &Chain, ctx: &mut EvalContext) {
+        self.eval_pipeline(&chain.first, ctx);
 
         for step in &chain.rest {
-            if outcome.should_exit.is_some() {
+            if ctx.outcome.should_exit.is_some() {
                 break;
             }
 
             let should_run = match step.op {
-                ChainOp::And => outcome.status == 0,
-                ChainOp::Or => outcome.status != 0,
+                ChainOp::And => ctx.outcome.status == 0,
+                ChainOp::Or => ctx.outcome.status != 0,
             };
 
             if should_run {
-                self.eval_pipeline(&step.pipeline, outcome);
+                self.eval_pipeline(&step.pipeline, ctx);
             }
         }
     }
 
-    fn eval_pipeline(&mut self, pipeline: &Pipeline, outcome: &mut EvalOutcome) {
+    fn eval_pipeline(&mut self, pipeline: &Pipeline, ctx: &mut EvalContext) {
         if pipeline.commands.len() == 1 {
-            self.eval_single_command(&pipeline.commands[0], outcome);
+            self.eval_single_command(&pipeline.commands[0], ctx);
             return;
         }
 
         let mut stages = Vec::new();
 
         for cmd in &pipeline.commands {
-            let (words, redirects) = match self.expand_command(cmd) {
+            let (words, redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
                 Ok(pair) => pair,
                 Err(msg) => {
-                    self.record_error(outcome, 1, &msg);
+                    self.record_error(&mut ctx.outcome, 1, &msg);
                     return;
                 }
             };
 
             let Some((program, args)) = words.split_first() else {
-                self.record_error(outcome, 1, "teesh: empty command in pipeline\n");
+                self.record_error(&mut ctx.outcome, 1, "teesh: empty command in pipeline\n");
                 return;
             };
 
@@ -119,25 +154,20 @@ impl Shell {
             });
         }
 
-        let env = self.vars.exported_env();
-
-        match run_pipeline(&stages, &self.cwd, &env, self.io_mode) {
-            Ok(status) => self.record_status(outcome, status),
-            Err(err) => self.record_pipeline_error(outcome, err),
-        }
+        self.run_stages(&stages, ctx);
     }
 
-    fn eval_single_command(&mut self, cmd: &Command, outcome: &mut EvalOutcome) {
-        let (words, redirects) = match self.expand_command(cmd) {
+    fn eval_single_command(&mut self, cmd: &Command, ctx: &mut EvalContext) {
+        let (words, redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
             Ok(pair) => pair,
             Err(msg) => {
-                self.record_error(outcome, 1, &msg);
+                self.record_error(&mut ctx.outcome, 1, &msg);
                 return;
             }
         };
 
         let Some((program, args)) = words.split_first() else {
-            self.record_status(outcome, 0);
+            self.record_status(&mut ctx.outcome, 0);
             return;
         };
 
@@ -145,14 +175,14 @@ impl Shell {
             if !redirects.is_empty() {
                 let msg =
                     format!("teesh: redirection on builtin '{program}' is not supported yet\n");
-                self.record_error(outcome, 1, &msg);
+                self.record_error(&mut ctx.outcome, 1, &msg);
                 return;
             }
 
             if let Some(res) = run_builtin(program, args, &mut self.vars, &mut self.cwd) {
-                outcome.stderr.push_str(&res.stderr);
-                outcome.should_exit = res.should_exit;
-                self.record_status(outcome, res.status);
+                ctx.outcome.stderr.push_str(&res.stderr);
+                ctx.outcome.should_exit = res.should_exit;
+                self.record_status(&mut ctx.outcome, res.status);
             }
 
             return;
@@ -163,37 +193,56 @@ impl Shell {
             args: args.to_vec(),
             redirects,
         };
+        self.run_stages(&[stage], ctx);
+    }
+
+    fn run_stages(&mut self, stages: &[PipelineStage], ctx: &mut EvalContext) {
         let env = self.vars.exported_env();
 
-        match run_pipeline(&[stage], &self.cwd, &env, self.io_mode) {
-            Ok(status) => self.record_status(outcome, status),
-            Err(err) => self.record_pipeline_error(outcome, err),
+        if let Some(buf) = &mut ctx.stdout {
+            match capture_pipeline(stages, &self.cwd, &env, self.io_mode) {
+                Ok((status, out)) => {
+                    buf.push_str(&out);
+                    self.record_status(&mut ctx.outcome, status);
+                }
+                Err(err) => self.record_pipeline_error(&mut ctx.outcome, err),
+            }
+        } else {
+            match run_pipeline(stages, &self.cwd, &env, self.io_mode) {
+                Ok(status) => self.record_status(&mut ctx.outcome, status),
+                Err(err) => self.record_pipeline_error(&mut ctx.outcome, err),
+            }
         }
     }
 
     fn expand_command(
         &self,
         cmd: &Command,
+        stderr: &mut String,
     ) -> Result<(Vec<String>, Vec<ResolvedRedirect>), String> {
         let mut words = Vec::new();
 
         for word in &cmd.words {
-            let expanded = expand_word(word, &self.vars).map_err(expand_error_msg)?;
+            let expanded = self.expand_word_in(word, stderr)?;
             words.extend(expanded);
         }
 
-        let redirects = self.expand_redirects(&cmd.redirects)?;
+        let redirects = self.expand_redirects(&cmd.redirects, stderr)?;
         Ok((words, redirects))
     }
 
-    fn expand_redirects(&self, redirects: &[Redirect]) -> Result<Vec<ResolvedRedirect>, String> {
+    fn expand_redirects(
+        &self,
+        redirects: &[Redirect],
+        stderr: &mut String,
+    ) -> Result<Vec<ResolvedRedirect>, String> {
         let mut out = Vec::new();
 
         for redir in redirects {
             let target = match &redir.target {
                 None => None,
                 Some(word) => {
-                    let mut items = expand_word(word, &self.vars).map_err(expand_error_msg)?;
+                    let mut items = self.expand_word_in(word, stderr)?;
 
                     if items.len() != 1 {
                         return Err(String::from(
@@ -212,6 +261,15 @@ impl Shell {
         }
 
         Ok(out)
+    }
+
+    fn expand_word_in(&self, word: &Word, stderr: &mut String) -> Result<Vec<String>, String> {
+        expand_word_with(word, &self.vars, &mut |program| {
+            let captured = self.capture_program(program);
+            stderr.push_str(&captured.stderr);
+            Ok(captured.stdout)
+        })
+        .map_err(expand_error_msg)
     }
 
     fn record_status(&mut self, outcome: &mut EvalOutcome, status: i32) {
@@ -359,6 +417,59 @@ mod tests {
         let empty = run(&mut shell, "$missing_var");
         assert_eq!(empty.status, 0);
         assert!(empty.stderr.is_empty());
+    }
+
+    #[test]
+    fn evaluates_command_substitution_and_isolates_state() {
+        let dir = TempDir::new("subst");
+        let sub = dir.0.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+
+        let mut shell = test_shell(dir.0.clone());
+
+        let res = run(
+            &mut shell,
+            r#"set ver $(cargo --version); set msg "v=$(cargo --version)""#,
+        );
+        assert_eq!(res.status, 0);
+
+        match shell.vars().get("ver") {
+            Some(Value::Text(text)) => {
+                assert!(text.starts_with("cargo "));
+                assert!(!text.ends_with('\n'));
+                assert_eq!(
+                    shell.vars().get("msg"),
+                    Some(Value::Text(format!("v={text}")))
+                );
+            }
+            other => panic!("expected Text version, got {other:?}"),
+        }
+
+        let res = run(&mut shell, "set pair $(cargo --version; cargo --version)");
+        assert_eq!(res.status, 0);
+
+        match shell.vars().get("pair") {
+            Some(Value::List(items)) => assert_eq!(items.len(), 2),
+            other => panic!("expected 2-item List, got {other:?}"),
+        }
+
+        let res = run(
+            &mut shell,
+            "set isolated $(cd sub; set leaked 1; exit 2; cargo --version)",
+        );
+        assert_eq!(res.status, 0);
+        assert_eq!(res.should_exit, None);
+        assert_eq!(shell.cwd(), dir.0.as_path());
+        assert_eq!(shell.vars().get("leaked"), None);
+        assert_eq!(shell.vars().get("isolated"), Some(Value::List(Vec::new())));
+
+        let res = run(
+            &mut shell,
+            "set fallback $(definitely_missing_xyz || cargo --version)",
+        );
+        assert_eq!(res.status, 0);
+        assert!(res.stderr.contains("command not found"));
+        assert!(matches!(shell.vars().get("fallback"), Some(Value::Text(_))));
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub enum VarError {
     InvalidName,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Vars {
     values: HashMap<String, Value>,
     exported: HashSet<String>,
