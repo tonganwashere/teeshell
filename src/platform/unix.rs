@@ -1,4 +1,5 @@
 use std::ffi::c_int;
+use std::path::PathBuf;
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
@@ -15,6 +16,10 @@ pub fn setup_signals() {
     unsafe {
         let _ = sigaction(Signal::SIGINT, &action);
     }
+}
+
+pub fn normalize_path(path: PathBuf) -> PathBuf {
+    path
 }
 
 pub fn path_list_separator() -> &'static str {

@@ -1,6 +1,6 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::platform::{self, ResolveDirError};
 use crate::shell::variables::{Value, VarError, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,9 +62,14 @@ fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinRes
         return BuiltinResult::err(String::from("cd: empty path\n"));
     }
 
-    let next = match resolve_dir(cwd, &raw) {
+    let next = match platform::resolve_dir(cwd, &raw) {
         Ok(path) => path,
-        Err(msg) => return BuiltinResult::err(msg),
+        Err(ResolveDirError::NotDirectory) => {
+            return BuiltinResult::err(format!("cd: not a directory: {raw}\n"));
+        }
+        Err(ResolveDirError::Io(err)) => {
+            return BuiltinResult::err(format!("cd: {raw}: {err}\n"));
+        }
     };
 
     let _ = vars.export(
@@ -73,48 +78,6 @@ fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinRes
     );
     *cwd = next;
     BuiltinResult::ok()
-}
-
-fn resolve_dir(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
-    let candidate = cwd.join(raw);
-
-    let meta = match fs::metadata(&candidate) {
-        Ok(meta) => meta,
-        Err(err) => return Err(format!("cd: {raw}: {err}\n")),
-    };
-
-    if !meta.is_dir() {
-        return Err(format!("cd: not a directory: {raw}\n"));
-    }
-
-    // verify +x traversal permission on unix
-    if let Err(err) = fs::metadata(candidate.join(".")) {
-        return Err(format!("cd: {raw}: {err}\n"));
-    }
-
-    let canonical = match fs::canonicalize(&candidate) {
-        Ok(path) => path,
-        Err(err) => return Err(format!("cd: {raw}: {err}\n")),
-    };
-
-    Ok(strip_verbatim_prefix(canonical))
-}
-
-#[cfg(windows)]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    if let Some(text) = path.to_str()
-        && let Some(rest) = text.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return PathBuf::from(rest);
-    }
-
-    path
-}
-
-#[cfg(not(windows))]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
 }
 
 fn home_dir(vars: &Vars) -> Option<String> {
@@ -202,6 +165,7 @@ fn var_error_msg(cmd: &str, name: &str, err: VarError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     struct TempDir(PathBuf);
 
@@ -209,7 +173,8 @@ mod tests {
         fn new(name: &str) -> TempDir {
             let path = std::env::temp_dir().join(format!("teesh_cd_{}_{name}", std::process::id()));
             fs::create_dir_all(&path).expect("create temp dir");
-            let canonical = strip_verbatim_prefix(fs::canonicalize(&path).expect("canonicalize"));
+            let canonical =
+                platform::normalize_path(fs::canonicalize(&path).expect("canonicalize"));
             TempDir(canonical)
         }
     }
