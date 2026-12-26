@@ -252,7 +252,7 @@ fn parse_subst(tokens: &[Token], start: usize) -> Result<(WordPart, usize), Pars
 fn unexpected_at(tokens: &[Token], pos: usize) -> ParseError {
     let err_pos = match tokens.get(pos) {
         Some(token) => token.start,
-        None => 0,
+        None => tokens.last().map_or(0, |token| token.end),
     };
 
     ParseError {
@@ -448,12 +448,64 @@ mod tests {
     }
 
     #[test]
+    fn parse_valid_table() {
+        let cases = [
+            ("echo hi", 1, 1),
+            ("a | b | c", 1, 3),
+            ("a && b || c; d\ne", 3, 1),
+            ("echo $(echo (a b)) > out.txt 2>> err.txt &>> all.txt", 1, 1),
+            ("echo a\\\nb \"${x}_1\" 'it\\'s ok'", 1, 1),
+            ("echo a; # trailing comment\n", 1, 1),
+        ];
+
+        for (input, expected_chains, first_stages) in cases {
+            let program = parse(input).expect("valid input should parse");
+            assert_eq!(program.chains.len(), expected_chains, "input: {input:?}");
+            assert_eq!(
+                program.chains[0].first.commands.len(),
+                first_stages,
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_error_table() {
         let cases = [
             (
                 "echo 'unclosed",
                 ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote),
                 5,
+            ),
+            (
+                "echo \"unclosed",
+                ParseErrorKind::Lex(LexErrorKind::UnterminatedDoubleQuote),
+                5,
+            ),
+            (
+                "echo ${unclosed",
+                ParseErrorKind::Lex(LexErrorKind::UnterminatedVariable),
+                5,
+            ),
+            (
+                "echo ${1bad}",
+                ParseErrorKind::Lex(LexErrorKind::InvalidVariable),
+                5,
+            ),
+            (
+                "echo $(pwd",
+                ParseErrorKind::Lex(LexErrorKind::UnterminatedSubst),
+                5,
+            ),
+            (
+                r"echo hi\",
+                ParseErrorKind::Lex(LexErrorKind::TrailingBackslash),
+                7,
+            ),
+            (
+                "echo hi 2>&10",
+                ParseErrorKind::Lex(LexErrorKind::InvalidRedirect),
+                8,
             ),
             ("| ls", ParseErrorKind::UnexpectedToken, 0),
             ("> out.txt", ParseErrorKind::UnexpectedToken, 0),
@@ -484,13 +536,14 @@ mod tests {
     #[test]
     fn never_panics_on_messy_inputs() {
         let alphabet = [
-            "a", " ", "\t", "\n", "\r\n", "'", "\"", "\\", "$", "${", "}", "$(", ")", "|", "||",
-            "&&", ";", "#", "<", ">", ">>", "2>", "2>&1", "&>", "é", "🚀",
+            "a", " ", "\t", "\n", "\r\n", "'", "\"", "\\", "\\\n", "$", "${", "}", "$(", "(", ")",
+            "|", "||", "&&", ";", "#", "<", ">", ">>", "2>", "2>>", "2>&1", "2>&10", "&>", "&>>",
+            "é", "🚀", "\0",
         ];
         let mut seed: u64 = 0x1234_5678_9abc_def0;
 
-        for case in 0..2000 {
-            let len = (case % 24) + 1;
+        for case in 0..5000 {
+            let len = (case % 32) + 1;
             let mut input = String::new();
 
             for _ in 0..len {
@@ -499,7 +552,22 @@ mod tests {
                 input.push_str(alphabet[idx]);
             }
 
-            let _ = parse(&input);
+            if let Err(err) = parse(&input) {
+                assert!(
+                    err.pos <= input.len() && input.is_char_boundary(err.pos),
+                    "invalid error pos {} for input {input:?}",
+                    err.pos
+                );
+            }
         }
+
+        let deep = "$(".repeat(100) + &")".repeat(100);
+        assert!(matches!(
+            parse(&deep),
+            Err(ParseError {
+                kind: ParseErrorKind::Lex(LexErrorKind::NestingTooDeep),
+                ..
+            })
+        ));
     }
 }
