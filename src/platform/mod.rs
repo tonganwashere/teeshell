@@ -1,3 +1,5 @@
+pub mod terminal;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

@@ -9,6 +9,7 @@ use teeshell::shell::evaluator::Shell;
 
 fn main() {
     panic::set_hook(Box::new(|info| {
+        platform::terminal::restore_terminal();
         eprintln!("teesh: internal error: {info}");
     }));
 

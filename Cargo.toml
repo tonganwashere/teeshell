@@ -8,9 +8,7 @@ name = "teesh"
 path = "src/main.rs"
 
 [dependencies]
+crossterm = "0.29"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["signal"] }
-
-[dev-dependencies]
-crossterm = "0.29"
