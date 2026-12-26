@@ -63,6 +63,10 @@ impl Shell {
         &self.cwd
     }
 
+    pub fn set_status(&mut self, code: i32) {
+        self.vars.set_status(code);
+    }
+
     pub fn eval_program(&mut self, program: &Program) -> EvalOutcome {
         let mut ctx = EvalContext {
             outcome: EvalOutcome {
