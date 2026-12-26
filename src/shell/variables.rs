@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
+
+use crate::platform;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -57,7 +58,7 @@ impl Vars {
     pub fn from_env() -> Vars {
         let mut vars = Vars::new();
 
-        for (raw_key, raw_value) in env::vars_os() {
+        for (raw_key, raw_value) in platform::env_vars() {
             vars.load_os_entry(raw_key, raw_value);
         }
 
@@ -139,18 +140,10 @@ impl Vars {
 }
 
 fn export_separator(name: &str) -> &'static str {
-    if is_path_var(name) {
-        if cfg!(windows) { ";" } else { ":" }
+    if platform::is_path_var(name) {
+        platform::path_list_separator()
     } else {
         " "
-    }
-}
-
-fn is_path_var(name: &str) -> bool {
-    if cfg!(windows) {
-        name.eq_ignore_ascii_case("PATH")
-    } else {
-        name == "PATH"
     }
 }
 

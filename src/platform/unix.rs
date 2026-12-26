@@ -16,3 +16,11 @@ pub fn setup_signals() {
         let _ = sigaction(Signal::SIGINT, &action);
     }
 }
+
+pub fn path_list_separator() -> &'static str {
+    ":"
+}
+
+pub fn is_path_var(name: &str) -> bool {
+    name == "PATH"
+}

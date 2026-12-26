@@ -1,10 +1,10 @@
-use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
 use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
 use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Word};
+use crate::platform;
 use crate::shell::builtins::{is_builtin, run_builtin};
 use crate::shell::expand::{ExpandError, expand_word_with};
 use crate::shell::variables::{Value, Vars};
@@ -41,7 +41,7 @@ impl Default for Shell {
 impl Shell {
     pub fn new() -> Shell {
         let mut vars = Vars::from_env();
-        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = platform::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let _ = vars.export("PWD", Some(Value::Text(cwd.to_string_lossy().into_owned())));
 
         Shell {
