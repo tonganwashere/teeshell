@@ -1,0 +1,18 @@
+use std::ffi::c_int;
+
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+
+extern "C" fn handle_sigint(_: c_int) {}
+
+pub fn setup_signals() {
+    let action = SigAction::new(
+        SigHandler::Handler(handle_sigint),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+
+    // caught handler resets to SIG_DFL in children on exec
+    unsafe {
+        let _ = sigaction(Signal::SIGINT, &action);
+    }
+}

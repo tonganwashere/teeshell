@@ -2,42 +2,17 @@ use std::io::{self, Write};
 use std::panic;
 use std::process;
 
-#[cfg(unix)]
-use std::ffi::c_int;
-
-#[cfg(unix)]
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
-
 use teeshell::parser::lexer::LexErrorKind;
 use teeshell::parser::{ParseError, ParseErrorKind, parse};
+use teeshell::platform;
 use teeshell::shell::evaluator::Shell;
-
-#[cfg(unix)]
-extern "C" fn handle_sigint(_: c_int) {}
-
-#[cfg(unix)]
-fn setup_signals() {
-    let action = SigAction::new(
-        SigHandler::Handler(handle_sigint),
-        SaFlags::empty(),
-        SigSet::empty(),
-    );
-
-    // caught handler resets to SIG_DFL in children on exec
-    unsafe {
-        let _ = sigaction(Signal::SIGINT, &action);
-    }
-}
-
-#[cfg(not(unix))]
-fn setup_signals() {}
 
 fn main() {
     panic::set_hook(Box::new(|info| {
         eprintln!("teesh: internal error: {info}");
     }));
 
-    setup_signals();
+    platform::setup_signals();
 
     let mut shell = Shell::new();
 
