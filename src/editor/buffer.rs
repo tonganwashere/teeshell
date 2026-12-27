@@ -1,4 +1,14 @@
+use std::collections::VecDeque;
+
 use unicode_segmentation::UnicodeSegmentation;
+
+const MAX_UNDO: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
@@ -17,6 +27,8 @@ pub struct Buffer {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
+    undo_stack: VecDeque<Snapshot>,
+    redo_stack: VecDeque<Snapshot>,
 }
 
 impl Buffer {
@@ -29,6 +41,8 @@ impl Buffer {
             text: String::from(text),
             cursor: text.len(),
             anchor: None,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
         }
     }
 
@@ -60,14 +74,12 @@ impl Buffer {
     }
 
     pub fn delete_selection(&mut self) -> bool {
-        let Some((start, end)) = self.selection() else {
+        if self.selection().is_none() {
             return false;
-        };
+        }
 
-        self.text.drain(start..end);
-        self.cursor = start;
-        self.anchor = None;
-        true
+        self.push_undo();
+        self.remove_selection()
     }
 
     pub fn cut_selection(&mut self) -> Option<String> {
@@ -84,6 +96,8 @@ impl Buffer {
         self.text.clear();
         self.cursor = 0;
         self.anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -91,10 +105,33 @@ impl Buffer {
         self.text.push_str(text);
         self.cursor = self.text.len();
         self.anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+
+        self.redo_stack.push_back(self.snapshot());
+        self.restore(prev);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return false;
+        };
+
+        self.undo_stack.push_back(self.snapshot());
+        self.restore(next);
+        true
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        self.delete_selection();
+        self.push_undo();
+        self.remove_selection();
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
     }
@@ -104,7 +141,8 @@ impl Buffer {
             return;
         }
 
-        self.delete_selection();
+        self.push_undo();
+        self.remove_selection();
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
@@ -118,6 +156,7 @@ impl Buffer {
             return false;
         }
 
+        self.push_undo();
         let prev = prev_grapheme(&self.text, self.cursor);
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
@@ -133,6 +172,7 @@ impl Buffer {
             return false;
         }
 
+        self.push_undo();
         let next = next_grapheme(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
         true
@@ -183,6 +223,7 @@ impl Buffer {
             return false;
         }
 
+        self.push_undo();
         let prev = prev_word(&self.text, self.cursor);
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
@@ -198,6 +239,7 @@ impl Buffer {
             return false;
         }
 
+        self.push_undo();
         let next = next_word(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
         true
@@ -269,6 +311,40 @@ impl Buffer {
         }
 
         Some(target)
+    }
+
+    fn remove_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() == MAX_UNDO {
+            self.undo_stack.pop_front();
+        }
+
+        self.undo_stack.push_back(self.snapshot());
+        self.redo_stack.clear();
+    }
+
+    fn restore(&mut self, snap: Snapshot) {
+        self.text = snap.text;
+        self.cursor = snap.cursor;
+        self.anchor = None;
     }
 }
 
@@ -590,5 +666,56 @@ mod tests {
         assert!(buf.select(Motion::WordLeft));
         assert!(buf.delete_word_right());
         assert_eq!(buf.text(), "one ");
+    }
+
+    #[test]
+    fn undoes_and_redoes_edits_and_selection_replacements() {
+        let mut buf = Buffer::new();
+        assert!(!buf.undo());
+        assert!(!buf.redo());
+
+        buf.insert_str("echo hello");
+        buf.insert_char('!');
+        assert_eq!(buf.text(), "echo hello!");
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "echo hello");
+        assert_eq!(buf.cursor(), 10);
+
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "echo hello!");
+        assert_eq!(buf.cursor(), 11);
+
+        assert!(buf.undo());
+        assert!(buf.select(Motion::WordLeft));
+        buf.insert_str("teesh");
+        assert_eq!(buf.text(), "echo teesh");
+        assert!(!buf.redo());
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "echo hello");
+        assert_eq!(buf.selection(), None);
+
+        buf.set_text("fresh");
+        assert!(!buf.undo());
+        assert!(!buf.redo());
+    }
+
+    #[test]
+    fn caps_undo_history_at_max_limit() {
+        let mut buf = Buffer::new();
+
+        for _ in 0..(MAX_UNDO + 5) {
+            buf.insert_char('a');
+        }
+
+        let mut steps = 0;
+
+        while buf.undo() {
+            steps += 1;
+        }
+
+        assert_eq!(steps, MAX_UNDO);
+        assert_eq!(buf.text().len(), 5);
     }
 }
