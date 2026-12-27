@@ -1,10 +1,14 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::cursor::Show;
+use crossterm::cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show};
 use crossterm::event::{self as ct_event, DisableBracketedPaste, EnableBracketedPaste};
-use crossterm::execute;
-use crossterm::terminal::{self as ct_terminal, disable_raw_mode, enable_raw_mode};
+use crossterm::style::{Attribute, Print, SetAttribute};
+use crossterm::terminal::{
+    self as ct_terminal, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
+    disable_raw_mode, enable_raw_mode,
+};
+use crossterm::{execute, queue};
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -52,6 +56,56 @@ impl KeyModifiers {
         ctrl: false,
         alt: false,
     };
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextStyle {
+    #[default]
+    Plain,
+    Bold,
+    Dim,
+    Reverse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermOp {
+    MoveUp(u16),
+    MoveDown(u16),
+    MoveToColumn(u16),
+    ClearUntilNewLine,
+    ClearFromCursorDown,
+    ClearScreen,
+    Newline,
+    Write { text: String, style: TextStyle },
+}
+
+pub trait Terminal {
+    fn size(&self) -> io::Result<(u16, u16)>;
+    fn read_event(&mut self) -> io::Result<InputEvent>;
+    fn draw(&mut self, ops: &[TermOp]) -> io::Result<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct CrosstermTerminal;
+
+impl Terminal for CrosstermTerminal {
+    fn size(&self) -> io::Result<(u16, u16)> {
+        terminal_size()
+    }
+
+    fn read_event(&mut self) -> io::Result<InputEvent> {
+        read_event()
+    }
+
+    fn draw(&mut self, ops: &[TermOp]) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+
+        let mut out = BufWriter::new(io::stdout().lock());
+        queue_ops(&mut out, ops)?;
+        out.flush()
+    }
 }
 
 pub struct TerminalGuard(());
@@ -169,6 +223,50 @@ fn normalize_paste(text: String) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn queue_ops(out: &mut impl Write, ops: &[TermOp]) -> io::Result<()> {
+    queue!(out, BeginSynchronizedUpdate, Hide)?;
+
+    for op in ops {
+        queue_op(out, op)?;
+    }
+
+    queue!(out, Show, EndSynchronizedUpdate)
+}
+
+fn queue_op(out: &mut impl Write, op: &TermOp) -> io::Result<()> {
+    match op {
+        TermOp::MoveUp(0) | TermOp::MoveDown(0) => Ok(()),
+        TermOp::MoveUp(n) => queue!(out, MoveUp(*n)),
+        TermOp::MoveDown(n) => queue!(out, MoveDown(*n)),
+        TermOp::MoveToColumn(col) => queue!(out, MoveToColumn(*col)),
+        TermOp::ClearUntilNewLine => queue!(out, Clear(ClearType::UntilNewLine)),
+        TermOp::ClearFromCursorDown => queue!(out, Clear(ClearType::FromCursorDown)),
+        TermOp::ClearScreen => queue!(out, Clear(ClearType::All), MoveTo(0, 0)),
+        TermOp::Newline => queue!(out, Print("\r\n")),
+        TermOp::Write { text, style } => queue_styled(out, text, *style),
+    }
+}
+
+fn queue_styled(out: &mut impl Write, text: &str, style: TextStyle) -> io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let attr = match style {
+        TextStyle::Plain => return queue!(out, Print(text)),
+        TextStyle::Bold => Attribute::Bold,
+        TextStyle::Dim => Attribute::Dim,
+        TextStyle::Reverse => Attribute::Reverse,
+    };
+
+    queue!(
+        out,
+        SetAttribute(attr),
+        Print(text),
+        SetAttribute(Attribute::Reset)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +377,51 @@ mod tests {
         );
 
         assert_eq!(map_event(ct_event::Event::FocusGained), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queues_ansi_ops_and_skips_noops() {
+        let ops = [
+            TermOp::MoveUp(0),
+            TermOp::MoveUp(2),
+            TermOp::MoveDown(0),
+            TermOp::MoveToColumn(3),
+            TermOp::ClearUntilNewLine,
+            TermOp::Write {
+                text: String::from("hi"),
+                style: TextStyle::Plain,
+            },
+            TermOp::Write {
+                text: String::new(),
+                style: TextStyle::Reverse,
+            },
+            TermOp::Write {
+                text: String::from("sel"),
+                style: TextStyle::Reverse,
+            },
+            TermOp::Newline,
+            TermOp::ClearScreen,
+        ];
+
+        let mut buf = Vec::new();
+        queue_ops(&mut buf, &ops).expect("queue ops");
+        let text = String::from_utf8(buf).expect("valid utf8");
+
+        assert!(text.starts_with("\x1b[?2026h\x1b[?25l"));
+        assert!(text.ends_with("\x1b[?25h\x1b[?2026l"));
+        assert!(text.contains("\x1b[2A"));
+        assert!(!text.contains("\x1b[0A"));
+        assert!(!text.contains("\x1b[0B"));
+        assert!(text.contains("\x1b[4G"));
+        assert!(text.contains("\x1b[K"));
+        assert!(text.contains("hi\x1b[7msel\x1b[0m\r\n"));
+        assert!(text.contains("\x1b[2J\x1b[1;1H"));
+    }
+
+    #[test]
+    fn skips_empty_draw() {
+        let mut term = CrosstermTerminal;
+        term.draw(&[]).expect("empty draw should succeed");
     }
 }
