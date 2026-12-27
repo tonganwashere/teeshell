@@ -101,6 +101,155 @@ impl Buffer {
     pub fn move_line_end(&mut self) {
         self.cursor = line_end(&self.text, self.cursor);
     }
+
+    pub fn move_word_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+
+        self.cursor = prev_word(&self.text, self.cursor);
+        true
+    }
+
+    pub fn move_word_right(&mut self) -> bool {
+        if self.cursor == self.text.len() {
+            return false;
+        }
+
+        self.cursor = next_word(&self.text, self.cursor);
+        true
+    }
+
+    pub fn delete_word_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+
+        let prev = prev_word(&self.text, self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+        true
+    }
+
+    pub fn delete_word_right(&mut self) -> bool {
+        if self.cursor == self.text.len() {
+            return false;
+        }
+
+        let next = next_word(&self.text, self.cursor);
+        self.text.drain(self.cursor..next);
+        true
+    }
+
+    pub fn move_up(&mut self) -> bool {
+        let cur_start = line_start(&self.text, self.cursor);
+
+        if cur_start == 0 {
+            return false;
+        }
+
+        let col = self.text[cur_start..self.cursor].graphemes(true).count();
+        let prev_end = cur_start - 1;
+        let prev_start = line_start(&self.text, prev_end);
+        self.cursor = nth_grapheme(&self.text, prev_start, prev_end, col);
+        true
+    }
+
+    pub fn move_down(&mut self) -> bool {
+        let cur_end = line_end(&self.text, self.cursor);
+
+        if cur_end == self.text.len() {
+            return false;
+        }
+
+        let cur_start = line_start(&self.text, self.cursor);
+        let col = self.text[cur_start..self.cursor].graphemes(true).count();
+        let next_start = cur_end + 1;
+        let next_end = line_end(&self.text, next_start);
+        self.cursor = nth_grapheme(&self.text, next_start, next_end, col);
+        true
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+fn classify(grapheme: &str) -> CharClass {
+    if grapheme.chars().all(char::is_whitespace) {
+        CharClass::Whitespace
+    } else if grapheme.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+fn prev_word(text: &str, cursor: usize) -> usize {
+    let mut iter = text[..cursor].grapheme_indices(true).rev().peekable();
+
+    while let Some(&(_, g)) = iter.peek() {
+        if classify(g) != CharClass::Whitespace {
+            break;
+        }
+
+        iter.next();
+    }
+
+    let Some((mut start, first)) = iter.next() else {
+        return 0;
+    };
+
+    let class = classify(first);
+
+    for (idx, g) in iter {
+        if classify(g) != class {
+            break;
+        }
+
+        start = idx;
+    }
+
+    start
+}
+
+fn next_word(text: &str, cursor: usize) -> usize {
+    let mut iter = text[cursor..].grapheme_indices(true).peekable();
+
+    while let Some(&(_, g)) = iter.peek() {
+        if classify(g) != CharClass::Whitespace {
+            break;
+        }
+
+        iter.next();
+    }
+
+    let Some((first_rel, first)) = iter.next() else {
+        return text.len();
+    };
+
+    let class = classify(first);
+    let mut end = cursor + first_rel + first.len();
+
+    for (rel, g) in iter {
+        if classify(g) != class {
+            break;
+        }
+
+        end = cursor + rel + g.len();
+    }
+
+    end
+}
+
+fn nth_grapheme(text: &str, start: usize, end: usize, col: usize) -> usize {
+    text[start..end]
+        .grapheme_indices(true)
+        .nth(col)
+        .map_or(end, |(rel, _)| start + rel)
 }
 
 fn prev_grapheme(text: &str, cursor: usize) -> usize {
@@ -205,5 +354,52 @@ mod tests {
         assert_eq!(buf.cursor(), 0);
         buf.move_line_end();
         assert_eq!(buf.cursor(), 4);
+    }
+
+    #[test]
+    fn moves_and_deletes_by_word_boundaries() {
+        let mut buf = Buffer::from_text("cd /usr/bin --flag");
+
+        assert!(buf.move_word_left());
+        assert_eq!(&buf.text()[buf.cursor()..], "flag");
+        assert!(buf.move_word_left());
+        assert_eq!(&buf.text()[buf.cursor()..], "--flag");
+        assert!(buf.move_word_left());
+        assert_eq!(&buf.text()[buf.cursor()..], "bin --flag");
+
+        assert!(buf.delete_word_right());
+        assert_eq!(buf.text(), "cd /usr/ --flag");
+
+        assert!(buf.delete_word_left());
+        assert_eq!(buf.text(), "cd /usr --flag");
+
+        buf.move_line_start();
+        assert!(buf.move_word_right());
+        assert_eq!(&buf.text()[buf.cursor()..], " /usr --flag");
+        assert!(buf.move_word_right());
+        assert_eq!(&buf.text()[buf.cursor()..], "usr --flag");
+    }
+
+    #[test]
+    fn moves_up_and_down_across_lines_and_reports_edges() {
+        let mut single = Buffer::from_text("echo hi");
+        assert!(!single.move_up());
+        assert!(!single.move_down());
+
+        let mut buf = Buffer::from_text("e\u{0301}long\nhi\nabcdef");
+
+        assert!(!buf.move_down());
+        assert!(buf.move_up());
+        assert_eq!(&buf.text()[buf.cursor()..], "\nabcdef");
+
+        assert!(buf.move_up());
+        assert_eq!(&buf.text()[buf.cursor()..], "ong\nhi\nabcdef");
+        assert!(!buf.move_up());
+
+        assert!(buf.move_down());
+        assert_eq!(&buf.text()[buf.cursor()..], "\nabcdef");
+
+        assert!(buf.move_down());
+        assert_eq!(&buf.text()[buf.cursor()..], "cdef");
     }
 }
