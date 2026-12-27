@@ -1,9 +1,22 @@
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    LineStart,
+    LineEnd,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Buffer {
     text: String,
     cursor: usize,
+    anchor: Option<usize>,
 }
 
 impl Buffer {
@@ -15,6 +28,7 @@ impl Buffer {
         Buffer {
             text: String::from(text),
             cursor: text.len(),
+            anchor: None,
         }
     }
 
@@ -26,6 +40,42 @@ impl Buffer {
         self.cursor
     }
 
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+
+        if anchor == self.cursor {
+            return None;
+        }
+
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection()?;
+        Some(&self.text[start..end])
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.anchor.take().is_some()
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = String::from(self.selected_text()?);
+        self.delete_selection();
+        Some(text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -33,15 +83,18 @@ impl Buffer {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.anchor = None;
     }
 
     pub fn set_text(&mut self, text: &str) {
         self.text.clear();
         self.text.push_str(text);
         self.cursor = self.text.len();
+        self.anchor = None;
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
     }
@@ -51,11 +104,16 @@ impl Buffer {
             return;
         }
 
+        self.delete_selection();
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
 
     pub fn backspace(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+
         if self.cursor == 0 {
             return false;
         }
@@ -67,6 +125,10 @@ impl Buffer {
     }
 
     pub fn delete(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+
         if self.cursor == self.text.len() {
             return false;
         }
@@ -77,50 +139,46 @@ impl Buffer {
     }
 
     pub fn move_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
+        if let Some((start, _)) = self.selection() {
+            self.cursor = start;
+            self.anchor = None;
+            return true;
         }
 
-        self.cursor = prev_grapheme(&self.text, self.cursor);
-        true
+        self.move_to(Motion::Left)
     }
 
     pub fn move_right(&mut self) -> bool {
-        if self.cursor == self.text.len() {
-            return false;
+        if let Some((_, end)) = self.selection() {
+            self.cursor = end;
+            self.anchor = None;
+            return true;
         }
 
-        self.cursor = next_grapheme(&self.text, self.cursor);
-        true
+        self.move_to(Motion::Right)
     }
 
     pub fn move_line_start(&mut self) {
-        self.cursor = line_start(&self.text, self.cursor);
+        self.move_to(Motion::LineStart);
     }
 
     pub fn move_line_end(&mut self) {
-        self.cursor = line_end(&self.text, self.cursor);
+        self.move_to(Motion::LineEnd);
     }
 
     pub fn move_word_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-
-        self.cursor = prev_word(&self.text, self.cursor);
-        true
+        self.move_to(Motion::WordLeft)
     }
 
     pub fn move_word_right(&mut self) -> bool {
-        if self.cursor == self.text.len() {
-            return false;
-        }
-
-        self.cursor = next_word(&self.text, self.cursor);
-        true
+        self.move_to(Motion::WordRight)
     }
 
     pub fn delete_word_left(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+
         if self.cursor == 0 {
             return false;
         }
@@ -132,6 +190,10 @@ impl Buffer {
     }
 
     pub fn delete_word_right(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+
         if self.cursor == self.text.len() {
             return false;
         }
@@ -142,32 +204,71 @@ impl Buffer {
     }
 
     pub fn move_up(&mut self) -> bool {
-        let cur_start = line_start(&self.text, self.cursor);
-
-        if cur_start == 0 {
-            return false;
-        }
-
-        let col = self.text[cur_start..self.cursor].graphemes(true).count();
-        let prev_end = cur_start - 1;
-        let prev_start = line_start(&self.text, prev_end);
-        self.cursor = nth_grapheme(&self.text, prev_start, prev_end, col);
-        true
+        self.anchor = None;
+        self.move_if_possible(Motion::Up)
     }
 
     pub fn move_down(&mut self) -> bool {
-        let cur_end = line_end(&self.text, self.cursor);
+        self.anchor = None;
+        self.move_if_possible(Motion::Down)
+    }
 
-        if cur_end == self.text.len() {
+    pub fn select(&mut self, motion: Motion) -> bool {
+        let before = self.cursor;
+        let Some(target) = self.motion_target(motion) else {
             return false;
+        };
+
+        if self.anchor.is_none() {
+            self.anchor = Some(before);
         }
 
-        let cur_start = line_start(&self.text, self.cursor);
-        let col = self.text[cur_start..self.cursor].graphemes(true).count();
-        let next_start = cur_end + 1;
-        let next_end = line_end(&self.text, next_start);
-        self.cursor = nth_grapheme(&self.text, next_start, next_end, col);
+        self.cursor = target;
+
+        if self.anchor == Some(self.cursor) {
+            self.anchor = None;
+        }
+
         true
+    }
+
+    fn move_to(&mut self, motion: Motion) -> bool {
+        let cleared = self.clear_selection();
+        let moved = self.move_if_possible(motion);
+        cleared || moved
+    }
+
+    fn move_if_possible(&mut self, motion: Motion) -> bool {
+        let Some(target) = self.motion_target(motion) else {
+            return false;
+        };
+
+        self.cursor = target;
+        true
+    }
+
+    fn motion_target(&self, motion: Motion) -> Option<usize> {
+        let target = match motion {
+            Motion::Left if self.cursor > 0 => prev_grapheme(&self.text, self.cursor),
+            Motion::Right if self.cursor < self.text.len() => {
+                next_grapheme(&self.text, self.cursor)
+            }
+            Motion::LineStart => line_start(&self.text, self.cursor),
+            Motion::LineEnd => line_end(&self.text, self.cursor),
+            Motion::WordLeft if self.cursor > 0 => prev_word(&self.text, self.cursor),
+            Motion::WordRight if self.cursor < self.text.len() => {
+                next_word(&self.text, self.cursor)
+            }
+            Motion::Up => line_above(&self.text, self.cursor)?,
+            Motion::Down => line_below(&self.text, self.cursor)?,
+            _ => return None,
+        };
+
+        if target == self.cursor {
+            return None;
+        }
+
+        Some(target)
     }
 }
 
@@ -243,6 +344,33 @@ fn next_word(text: &str, cursor: usize) -> usize {
     }
 
     end
+}
+
+fn line_above(text: &str, cursor: usize) -> Option<usize> {
+    let cur_start = line_start(text, cursor);
+
+    if cur_start == 0 {
+        return None;
+    }
+
+    let col = text[cur_start..cursor].graphemes(true).count();
+    let prev_end = cur_start - 1;
+    let prev_start = line_start(text, prev_end);
+    Some(nth_grapheme(text, prev_start, prev_end, col))
+}
+
+fn line_below(text: &str, cursor: usize) -> Option<usize> {
+    let cur_end = line_end(text, cursor);
+
+    if cur_end == text.len() {
+        return None;
+    }
+
+    let cur_start = line_start(text, cursor);
+    let col = text[cur_start..cursor].graphemes(true).count();
+    let next_start = cur_end + 1;
+    let next_end = line_end(text, next_start);
+    Some(nth_grapheme(text, next_start, next_end, col))
 }
 
 fn nth_grapheme(text: &str, start: usize, end: usize, col: usize) -> usize {
@@ -401,5 +529,66 @@ mod tests {
 
         assert!(buf.move_down());
         assert_eq!(&buf.text()[buf.cursor()..], "cdef");
+    }
+
+    #[test]
+    fn selects_and_collapses_like_vscode() {
+        let mut buf = Buffer::from_text("hello world");
+        assert_eq!(buf.selection(), None);
+        assert!(!buf.clear_selection());
+
+        assert!(buf.select(Motion::WordLeft));
+        assert_eq!(buf.selection(), Some((6, 11)));
+        assert_eq!(buf.selected_text(), Some("world"));
+
+        assert!(buf.select(Motion::WordRight));
+        assert_eq!(buf.selection(), None);
+
+        assert!(buf.select(Motion::WordLeft));
+        assert!(buf.move_left());
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.cursor(), 6);
+
+        assert!(buf.select(Motion::LineEnd));
+        assert!(buf.move_right());
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.cursor(), 11);
+
+        let mut multi = Buffer::from_text("abc\ndef");
+        assert!(multi.select(Motion::Up));
+        assert_eq!(multi.selected_text(), Some("\ndef"));
+        assert!(multi.clear_selection());
+        assert_eq!(multi.selection(), None);
+    }
+
+    #[test]
+    fn edits_and_cuts_active_selection() {
+        let mut buf = Buffer::from_text("echo hello world");
+
+        assert!(buf.select(Motion::WordLeft));
+        buf.insert_str("");
+        assert_eq!(buf.selected_text(), Some("world"));
+
+        buf.insert_str("teesh");
+        assert_eq!(buf.text(), "echo hello teesh");
+        assert_eq!(buf.selection(), None);
+
+        assert!(buf.select(Motion::WordLeft));
+        buf.insert_char('!');
+        assert_eq!(buf.text(), "echo hello !");
+
+        assert!(buf.select(Motion::LineStart));
+        assert_eq!(buf.cut_selection(), Some(String::from("echo hello !")));
+        assert_eq!(buf.text(), "");
+        assert_eq!(buf.cut_selection(), None);
+
+        buf.set_text("one two three");
+        assert!(buf.select(Motion::WordLeft));
+        assert!(buf.backspace());
+        assert_eq!(buf.text(), "one two ");
+
+        assert!(buf.select(Motion::WordLeft));
+        assert!(buf.delete_word_right());
+        assert_eq!(buf.text(), "one ");
     }
 }
