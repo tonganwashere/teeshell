@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod keybindings;
+pub mod reedline_adapter;
 pub mod renderer;
 
 use std::io;
