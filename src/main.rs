@@ -72,6 +72,7 @@ fn format_parse_error(line: &str, err: &ParseError) -> String {
 
     let detail = match &err.kind {
         ParseErrorKind::UnexpectedToken => "unexpected token",
+        ParseErrorKind::UnexpectedEnd => "unexpected end of input",
         ParseErrorKind::MissingRedirectTarget => "missing redirection target",
         ParseErrorKind::Lex(LexErrorKind::TrailingBackslash) => "trailing backslash",
         ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote) => "unterminated single quote",

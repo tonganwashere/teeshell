@@ -14,7 +14,24 @@ pub struct ParseError {
 pub enum ParseErrorKind {
     Lex(LexErrorKind),
     UnexpectedToken,
+    UnexpectedEnd,
     MissingRedirectTarget,
+}
+
+pub fn is_incomplete(input: &str) -> bool {
+    matches!(
+        parse(input),
+        Err(ParseError {
+            kind: ParseErrorKind::UnexpectedEnd
+                | ParseErrorKind::Lex(
+                    LexErrorKind::TrailingBackslash
+                        | LexErrorKind::UnterminatedSingleQuote
+                        | LexErrorKind::UnterminatedDoubleQuote
+                        | LexErrorKind::UnterminatedSubst
+                ),
+            ..
+        })
+    )
 }
 
 pub fn parse(input: &str) -> Result<Program, ParseError> {
@@ -77,7 +94,7 @@ fn parse_chain(tokens: &[Token], start: usize) -> Result<(Chain, usize), ParseEr
 
         if pos == tokens.len() {
             return Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
+                kind: ParseErrorKind::UnexpectedEnd,
                 pos: op_pos,
             });
         }
@@ -104,7 +121,7 @@ fn parse_pipeline(tokens: &[Token], start: usize) -> Result<(Pipeline, usize), P
 
         if pos == tokens.len() {
             return Err(ParseError {
-                kind: ParseErrorKind::UnexpectedToken,
+                kind: ParseErrorKind::UnexpectedEnd,
                 pos: pipe_pos,
             });
         }
@@ -511,11 +528,11 @@ mod tests {
             ("> out.txt", ParseErrorKind::UnexpectedToken, 0),
             ("echo hi >", ParseErrorKind::MissingRedirectTarget, 8),
             ("echo hi > | sort", ParseErrorKind::MissingRedirectTarget, 8),
-            ("ls |", ParseErrorKind::UnexpectedToken, 3),
-            ("ls |\n", ParseErrorKind::UnexpectedToken, 3),
+            ("ls |", ParseErrorKind::UnexpectedEnd, 3),
+            ("ls |\n", ParseErrorKind::UnexpectedEnd, 3),
             ("ls | | sort", ParseErrorKind::UnexpectedToken, 5),
-            ("a &&", ParseErrorKind::UnexpectedToken, 2),
-            ("a &&\n", ParseErrorKind::UnexpectedToken, 2),
+            ("a &&", ParseErrorKind::UnexpectedEnd, 2),
+            ("a &&\n", ParseErrorKind::UnexpectedEnd, 2),
             ("a && || b", ParseErrorKind::UnexpectedToken, 5),
             ("&& a", ParseErrorKind::UnexpectedToken, 0),
             ("; echo a", ParseErrorKind::UnexpectedToken, 0),
@@ -569,5 +586,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn detects_incomplete_multiline_inputs() {
+        let incomplete = [
+            "echo 'open",
+            "echo \"open",
+            "echo $(ls",
+            r"echo hi\",
+            "ls |",
+            "ls |\n",
+            "a &&",
+            "a || # wait",
+        ];
+
+        for input in incomplete {
+            assert!(is_incomplete(input), "expected incomplete: {input:?}");
+        }
+
+        let complete_or_invalid = [
+            "",
+            "echo hi",
+            "echo 'closed'",
+            "ls |\nsort",
+            "| ls",
+            "ls | | sort",
+            "echo hi >",
+            "echo ${unclosed",
+            "echo ${1bad}",
+            "echo $(ls |)",
+        ];
+
+        for input in complete_or_invalid {
+            assert!(!is_incomplete(input), "expected not incomplete: {input:?}");
+        }
     }
 }
