@@ -26,16 +26,32 @@ struct RunResult {
 }
 
 fn run_teesh(cwd: &Path, script: &str) -> RunResult {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_teesh"))
-        .current_dir(cwd)
+    run_teesh_with(cwd, &["--no-config"], &[], Some(script))
+}
+
+fn run_teesh_with(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &Path)],
+    script: Option<&str>,
+) -> RunResult {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_teesh"));
+    cmd.current_dir(cwd)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn teesh");
+        .stderr(Stdio::piped());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes()).expect("write script");
+    for (key, val) in envs {
+        cmd.env(key, val);
+    }
+
+    let mut child = cmd.spawn().expect("spawn teesh");
+
+    if let Some(text) = script
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(text.as_bytes()).expect("write script");
     }
 
     let output = child.wait_with_output().expect("wait for teesh");
@@ -113,4 +129,63 @@ fn propagates_exit_codes_and_error_statuses() {
         "stderr: {}",
         missing_res.stderr
     );
+}
+
+#[test]
+fn runs_one_off_command_and_rejects_bad_cli_args() {
+    let dir = TempDir::new("cli_args");
+
+    let ok = run_teesh_with(
+        &dir.0,
+        &["--no-config", "-c", "set n 5; exit $n"],
+        &[],
+        None,
+    );
+    assert_eq!(ok.status, 5, "stderr: {}", ok.stderr);
+    assert!(!ok.stdout.contains("teesh> "));
+
+    let missing_arg = run_teesh_with(&dir.0, &["-c"], &[], None);
+    assert_eq!(missing_arg.status, 2);
+    assert!(missing_arg.stderr.contains("-c requires a command"));
+
+    let unknown = run_teesh_with(&dir.0, &["--bogus"], &[], None);
+    assert_eq!(unknown.status, 2);
+    assert!(unknown.stderr.contains("unknown argument"));
+}
+
+#[test]
+fn warns_on_broken_config_and_skips_it_in_safe_mode() {
+    let dir = TempDir::new("broken_cfg");
+    let cfg_dir = dir.0.join("teeshell");
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::write(cfg_dir.join("config.toml"), "[prompt]\nbad_key = 1\n").expect("write config");
+
+    #[cfg(unix)]
+    let cfg_env = "XDG_CONFIG_HOME";
+    #[cfg(windows)]
+    let cfg_env = "APPDATA";
+
+    let warned = run_teesh_with(
+        &dir.0,
+        &["-c", "cargo --version"],
+        &[(cfg_env, dir.0.as_path())],
+        None,
+    );
+    assert_eq!(warned.status, 0, "stderr: {}", warned.stderr);
+    assert!(warned.stdout.starts_with("cargo "));
+    assert!(
+        warned.stderr.contains("invalid config"),
+        "stderr: {}",
+        warned.stderr
+    );
+
+    let safe = run_teesh_with(
+        &dir.0,
+        &["--no-config", "-c", "cargo --version"],
+        &[(cfg_env, dir.0.as_path())],
+        None,
+    );
+    assert_eq!(safe.status, 0, "stderr: {}", safe.stderr);
+    assert!(safe.stdout.starts_with("cargo "));
+    assert!(safe.stderr.is_empty(), "stderr: {}", safe.stderr);
 }
