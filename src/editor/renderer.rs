@@ -241,6 +241,23 @@ pub fn build_frame(prompt: &str, continuation: &str, buf: &Buffer, width: u16) -
     }
 }
 
+pub fn build_search_frame(query: &Buffer, matched: Option<&str>, width: u16) -> Frame {
+    let mut frame = build_frame("(search)> ", "... ", query, width);
+    let mut preview = Layout::new(width);
+
+    match matched {
+        Some(cmd) => {
+            let one_line = cmd.replace('\n', " ↵ ");
+            preview.push_text("  ", TextStyle::Dim);
+            preview.push_text(&one_line, TextStyle::Plain);
+        }
+        None => preview.push_text("  (no match)", TextStyle::Dim),
+    }
+
+    frame.rows.extend(preview.rows);
+    frame
+}
+
 struct Layout {
     rows: Vec<Row>,
     col: usize,
@@ -531,5 +548,19 @@ mod tests {
 
         renderer.clear_screen(&mut term).expect("clear screen");
         assert_eq!(term.draws.last(), Some(&vec![TermOp::ClearScreen]));
+    }
+
+    #[test]
+    fn builds_search_frame_with_match_and_no_match_preview() {
+        let query = Buffer::from_text("git");
+
+        let matched = build_search_frame(&query, Some("git status\ngit diff"), 80);
+        assert_eq!(matched.rows.len(), 2);
+        assert_eq!(row_text(&matched.rows[0]), "(search)> git");
+        assert_eq!(row_text(&matched.rows[1]), "  git status ↵ git diff");
+        assert_eq!((matched.cursor_row, matched.cursor_col), (0, 13));
+
+        let empty = build_search_frame(&query, None, 80);
+        assert_eq!(row_text(&empty.rows[1]), "  (no match)");
     }
 }
