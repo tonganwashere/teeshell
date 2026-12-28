@@ -61,6 +61,18 @@ pub fn is_path_var(name: &str) -> bool {
     imp::is_path_var(name)
 }
 
+pub fn config_file_path() -> Option<PathBuf> {
+    imp::config_dir(&env_var_os).map(|dir| dir.join("config.toml"))
+}
+
+pub fn history_file_path() -> Option<PathBuf> {
+    imp::data_dir(&env_var_os).map(|dir| dir.join("history"))
+}
+
+fn env_var_os(name: &str) -> Option<OsString> {
+    env::var_os(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +137,79 @@ mod tests {
                 PathBuf::from(r"C:\Users")
             );
         }
+    }
+
+    #[test]
+    fn resolves_config_and_data_dirs_from_env() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| (String::from(*k), OsString::from(*v)))
+                .collect();
+
+            move |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+
+        #[cfg(unix)]
+        {
+            let xdg = lookup(&[
+                ("XDG_CONFIG_HOME", "/tmp/cfg"),
+                ("XDG_DATA_HOME", "/tmp/data"),
+                ("HOME", "/home/tongan"),
+            ]);
+            assert_eq!(
+                imp::config_dir(&xdg),
+                Some(PathBuf::from("/tmp/cfg/teeshell"))
+            );
+            assert_eq!(
+                imp::data_dir(&xdg),
+                Some(PathBuf::from("/tmp/data/teeshell"))
+            );
+
+            let rel_xdg = lookup(&[
+                ("XDG_CONFIG_HOME", "relative/cfg"),
+                ("XDG_DATA_HOME", ""),
+                ("HOME", "/home/tongan"),
+            ]);
+            assert_eq!(
+                imp::config_dir(&rel_xdg),
+                Some(PathBuf::from("/home/tongan/.config/teeshell"))
+            );
+            assert_eq!(
+                imp::data_dir(&rel_xdg),
+                Some(PathBuf::from("/home/tongan/.local/share/teeshell"))
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let appdata = lookup(&[
+                ("APPDATA", r"C:\Users\t\AppData\Roaming"),
+                ("LOCALAPPDATA", r"C:\Users\t\AppData\Local"),
+                ("USERPROFILE", r"C:\Users\t"),
+            ]);
+            assert_eq!(
+                imp::config_dir(&appdata),
+                Some(PathBuf::from(r"C:\Users\t\AppData\Roaming\teeshell"))
+            );
+            assert_eq!(
+                imp::data_dir(&appdata),
+                Some(PathBuf::from(r"C:\Users\t\AppData\Local\teeshell"))
+            );
+
+            let fallback = lookup(&[("APPDATA", ""), ("USERPROFILE", r"C:\Users\t")]);
+            assert_eq!(
+                imp::config_dir(&fallback),
+                Some(PathBuf::from(r"C:\Users\t\.config\teeshell"))
+            );
+            assert_eq!(
+                imp::data_dir(&fallback),
+                Some(PathBuf::from(r"C:\Users\t\.local\share\teeshell"))
+            );
+        }
+
+        let empty = lookup(&[]);
+        assert_eq!(imp::config_dir(&empty), None);
+        assert_eq!(imp::data_dir(&empty), None);
     }
 }

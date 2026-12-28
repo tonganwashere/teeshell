@@ -1,4 +1,4 @@
-use std::ffi::c_int;
+use std::ffi::{OsString, c_int};
 use std::path::PathBuf;
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
@@ -28,4 +28,36 @@ pub fn path_list_separator() -> &'static str {
 
 pub fn is_path_var(name: &str) -> bool {
     name == "PATH"
+}
+
+pub fn config_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = absolute_env(get_env("XDG_CONFIG_HOME")) {
+        return Some(xdg.join("teeshell"));
+    }
+
+    let home = non_empty(get_env("HOME"))?;
+    Some(PathBuf::from(home).join(".config").join("teeshell"))
+}
+
+pub fn data_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = absolute_env(get_env("XDG_DATA_HOME")) {
+        return Some(xdg.join("teeshell"));
+    }
+
+    let home = non_empty(get_env("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("teeshell"),
+    )
+}
+
+fn absolute_env(val: Option<OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(non_empty(val)?);
+    path.is_absolute().then_some(path)
+}
+
+fn non_empty(val: Option<OsString>) -> Option<OsString> {
+    val.filter(|v| !v.is_empty())
 }
