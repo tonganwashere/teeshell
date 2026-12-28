@@ -1,0 +1,269 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let path = std::env::temp_dir().join(format!("teesh_pty_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        TempDir(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Option<Box<dyn Write + Send>>,
+    child: Box<dyn Child + Send + Sync>,
+    output: Arc<(Mutex<String>, Condvar)>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
+impl PtySession {
+    fn spawn(cwd: &Path, cfg_home: &Path, data_home: &Path) -> PtySession {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_teesh"));
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("XDG_CONFIG_HOME", cfg_home);
+        cmd.env("XDG_DATA_HOME", data_home);
+
+        let child = pair.slave.spawn_command(cmd).expect("spawn teesh in pty");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        let writer = pair.master.take_writer().expect("take writer");
+        let output = Arc::new((Mutex::new(String::new()), Condvar::new()));
+        let out_clone = Arc::clone(&output);
+
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        let (lock, cvar) = &*out_clone;
+
+                        if let Ok(mut text) = lock.lock() {
+                            text.push_str(&chunk);
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            }
+        });
+
+        PtySession {
+            master: pair.master,
+            writer: Some(writer),
+            child,
+            output,
+            reader_thread: Some(reader_thread),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let writer = self.writer.as_mut().expect("pty writer open");
+        writer.write_all(bytes).expect("write to pty");
+        writer.flush().expect("flush pty");
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("resize pty");
+    }
+
+    fn wait_for(&self, needle: &str, from: usize) -> usize {
+        let deadline = Instant::now() + TIMEOUT;
+        let (lock, cvar) = &*self.output;
+        let mut text = lock.lock().expect("lock output");
+
+        loop {
+            if let Some(rel) = text[from..].find(needle) {
+                return from + rel + needle.len();
+            }
+
+            let now = Instant::now();
+
+            if now >= deadline {
+                panic!(
+                    "timed out waiting for {needle:?} in pty output:\n{:?}",
+                    *text
+                );
+            }
+
+            let (guard, _) = cvar
+                .wait_timeout(text, deadline - now)
+                .expect("condvar wait");
+            text = guard;
+        }
+    }
+
+    fn finish(mut self) -> (u32, String) {
+        let status = self.child.wait().expect("wait for teesh");
+        drop(self.writer.take());
+        drop(self.master);
+
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+
+        let text = self.output.0.lock().expect("lock output").clone();
+        (status.exit_code(), text)
+    }
+}
+
+#[test]
+fn edits_unicode_undo_redo_and_restores_terminal_on_ctrl_d() {
+    let dir = TempDir::new("unicode_undo");
+    let mut pty = PtySession::spawn(&dir.0, &dir.0.join("cfg"), &dir.0.join("data"));
+
+    let pos = pty.wait_for("teesh> ", 0);
+    pty.send("printf 'OUT:%s\\n' caféxyz".as_bytes());
+    pty.send(b"\x7f\x7f\x7f");
+    pty.send(b"!\x1a\x19\r");
+
+    let pos = pty.wait_for("OUT:café!", pos);
+    let _ = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"\x04");
+    let (code, out) = pty.finish();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\x1b[?2004l"),
+        "expected bracketed paste disable"
+    );
+    assert!(out.contains("\x1b[?25h"), "expected cursor show");
+}
+
+#[test]
+fn handles_multiline_paste_and_ctrl_c_cancel() {
+    let dir = TempDir::new("multiline_paste");
+    let mut pty = PtySession::spawn(&dir.0, &dir.0.join("cfg"), &dir.0.join("data"));
+
+    let pos = pty.wait_for("teesh> ", 0);
+    pty.send(b"printf 'ML:%s\\n' 'lineA\r");
+    let pos = pty.wait_for("... ", pos);
+
+    pty.send(b"\x1b[200~lineB\nlineC'\x1b[201~\r");
+    let pos = pty.wait_for("ML:lineA", pos);
+    let pos = pty.wait_for("lineB", pos);
+    let pos = pty.wait_for("lineC", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'SHOULD_NOT_RUN'\x03");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'ST:%s\\n' $status\r");
+    let pos = pty.wait_for("ST:130", pos);
+    let _ = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"\x04");
+    let (code, out) = pty.finish();
+    assert_eq!(code, 0);
+    assert!(!out.contains("SHOULD_NOT_RUN\r\n"));
+}
+
+#[test]
+fn persists_and_searches_history_across_pty_sessions() {
+    let dir = TempDir::new("history");
+    let cfg = dir.0.join("cfg");
+    let data = dir.0.join("data");
+
+    let mut s1 = PtySession::spawn(&dir.0, &cfg, &data);
+    let pos = s1.wait_for("teesh> ", 0);
+    s1.send(b"printf 'H:%s\\n' ALPHA_ONE\r");
+    let pos = s1.wait_for("H:ALPHA_ONE", pos);
+    let pos = s1.wait_for("teesh> ", pos);
+
+    s1.send(b" printf 'H:%s\\n' SECRET_SPACE\r");
+    let pos = s1.wait_for("H:SECRET_SPACE", pos);
+    let pos = s1.wait_for("teesh> ", pos);
+
+    s1.send(b"printf 'H:%s\\n' BETA_TWO\r");
+    let pos = s1.wait_for("H:BETA_TWO", pos);
+    let _ = s1.wait_for("teesh> ", pos);
+
+    s1.send(b"\x04");
+    assert_eq!(s1.finish().0, 0);
+
+    let saved = fs::read_to_string(data.join("teeshell").join("history")).expect("read history");
+    assert!(saved.contains("ALPHA_ONE"));
+    assert!(saved.contains("BETA_TWO"));
+    assert!(!saved.contains("SECRET_SPACE"));
+
+    let mut s2 = PtySession::spawn(&dir.0, &cfg, &data);
+    let pos = s2.wait_for("teesh> ", 0);
+    s2.send(b"\x1b[A\r");
+    let pos = s2.wait_for("H:BETA_TWO", pos);
+    let pos = s2.wait_for("teesh> ", pos);
+
+    s2.send(b"\x12alpha");
+    let pos = s2.wait_for("ALPHA_ONE", pos);
+    s2.send(b"\r");
+    let pos = s2.wait_for("teesh> ", pos);
+    s2.send(b"\r");
+    let pos = s2.wait_for("H:ALPHA_ONE", pos);
+    let _ = s2.wait_for("teesh> ", pos);
+
+    s2.send(b"\x04");
+    assert_eq!(s2.finish().0, 0);
+}
+
+#[test]
+fn loads_custom_prompt_and_handles_terminal_resize() {
+    let dir = TempDir::new("resize_cfg");
+    let cfg = dir.0.join("cfg");
+    let data = dir.0.join("data");
+    fs::create_dir_all(cfg.join("teeshell")).expect("create cfg dir");
+    fs::write(
+        cfg.join("teeshell").join("config.toml"),
+        "[prompt]\ntext = 'custom> '\n",
+    )
+    .expect("write config");
+
+    let mut pty = PtySession::spawn(&dir.0, &cfg, &data);
+    let pos = pty.wait_for("custom> ", 0);
+
+    pty.resize(40, 12);
+    pty.send(b"printf 'RS:%s\\n' RESIZED_OK\r");
+    let pos = pty.wait_for("RS:RESIZED_OK", pos);
+    let _ = pty.wait_for("custom> ", pos);
+
+    pty.send(b"\x04");
+    assert_eq!(pty.finish().0, 0);
+}
