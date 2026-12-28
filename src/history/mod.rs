@@ -1,4 +1,5 @@
 pub mod file;
+pub mod reedline_store;
 
 use std::collections::HashSet;
 use std::io;
