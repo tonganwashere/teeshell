@@ -1,3 +1,5 @@
+pub mod file;
+
 use std::collections::HashSet;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
