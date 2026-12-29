@@ -57,12 +57,26 @@ pub enum LexErrorKind {
     InvalidRedirect,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct LossyLex {
+    pub tokens: Vec<Token>,
+    pub error: Option<LexError>,
+}
+
 pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
+    let result = lex_lossy(input);
+
+    match result.error {
+        Some(err) => Err(err),
+        None => Ok(result.tokens),
+    }
+}
+
+pub fn lex_lossy(input: &str) -> LossyLex {
     let mut tokens = Vec::new();
+    let error = lex_tokens(input, 0, None, 0, &mut tokens).err();
 
-    lex_tokens(input, 0, None, 0, &mut tokens)?;
-
-    Ok(tokens)
+    LossyLex { tokens, error }
 }
 
 fn lex_tokens(
@@ -121,7 +135,8 @@ fn lex_tokens(
         } else if let Some(op) = read_operator(input, pos) {
             op
         } else {
-            read_word(input, pos, in_subst, &mut paren_depth)?
+            pos = read_word(input, pos, in_subst, &mut paren_depth, tokens)?;
+            continue;
         };
 
         pos = token.end;
@@ -473,7 +488,13 @@ fn read_double_quoted(
         }
 
         if ch == '$' {
-            let token = read_dollar(input, pos)?;
+            let token = match read_dollar(input, pos) {
+                Ok(token) => token,
+                Err(err) => {
+                    flush_text(text, text_start, pos, tokens);
+                    return Err(err);
+                }
+            };
 
             match token.kind {
                 TokenKind::Var(_) => {
@@ -494,6 +515,8 @@ fn read_double_quoted(
         text.push(ch);
         pos += ch.len_utf8();
     }
+
+    flush_text(text, text_start, pos, tokens);
 
     Err(LexError {
         kind: LexErrorKind::UnterminatedDoubleQuote,
@@ -548,7 +571,8 @@ fn read_word(
     start: usize,
     in_subst: bool,
     paren_depth: &mut usize,
-) -> Result<Token, LexError> {
+    tokens: &mut Vec<Token>,
+) -> Result<usize, LexError> {
     let mut pos = start;
     let mut word = String::new();
 
@@ -568,6 +592,14 @@ fn read_word(
                     pos += escaped.len_utf8();
                 }
                 None => {
+                    if !word.is_empty() {
+                        tokens.push(Token {
+                            kind: TokenKind::Word(word),
+                            start,
+                            end: slash_pos,
+                        });
+                    }
+
                     return Err(LexError {
                         kind: LexErrorKind::TrailingBackslash,
                         pos: slash_pos,
@@ -600,11 +632,12 @@ fn read_word(
         pos += ch.len_utf8();
     }
 
-    Ok(Token {
+    tokens.push(Token {
         kind: TokenKind::Word(word),
         start,
         end: pos,
-    })
+    });
+    Ok(pos)
 }
 
 fn is_space(ch: char) -> bool {
@@ -1205,6 +1238,100 @@ mod tests {
         assert_eq!(
             lex("\"$(pwd)"),
             err(LexErrorKind::UnterminatedDoubleQuote, 0)
+        );
+    }
+
+    fn lossy_kinds(input: &str) -> (Vec<TokenKind>, Option<LexError>) {
+        let res = lex_lossy(input);
+
+        for token in &res.tokens {
+            assert!(token.start <= token.end && token.end <= input.len());
+            assert!(input.is_char_boundary(token.start));
+            assert!(input.is_char_boundary(token.end));
+        }
+
+        let kinds = res.tokens.into_iter().map(|t| t.kind).collect();
+        (kinds, res.error)
+    }
+
+    #[test]
+    fn lossy_lex_preserves_tokens_before_and_inside_incomplete_constructs() {
+        assert_eq!(
+            lossy_kinds("echo hi"),
+            (vec![w("echo"), Space, w("hi")], None)
+        );
+
+        assert_eq!(
+            lossy_kinds(r#"echo "café $user tail"#),
+            (
+                vec![
+                    w("echo"),
+                    Space,
+                    DoubleQuoteStart,
+                    dq("café "),
+                    var("user"),
+                    dq(" tail"),
+                ],
+                Some(LexError {
+                    kind: LexErrorKind::UnterminatedDoubleQuote,
+                    pos: 5,
+                }),
+            )
+        );
+
+        assert_eq!(
+            lossy_kinds(r#"echo "hi ${HO"#),
+            (
+                vec![w("echo"), Space, DoubleQuoteStart, dq("hi ")],
+                Some(LexError {
+                    kind: LexErrorKind::UnterminatedVariable,
+                    pos: 9,
+                }),
+            )
+        );
+
+        assert_eq!(
+            lossy_kinds("echo $(git sta"),
+            (
+                vec![w("echo"), Space, SubstStart, w("git"), Space, w("sta")],
+                Some(LexError {
+                    kind: LexErrorKind::UnterminatedSubst,
+                    pos: 5,
+                }),
+            )
+        );
+
+        assert_eq!(
+            lossy_kinds("echo 'open"),
+            (
+                vec![w("echo"), Space],
+                Some(LexError {
+                    kind: LexErrorKind::UnterminatedSingleQuote,
+                    pos: 5,
+                }),
+            )
+        );
+
+        assert_eq!(
+            lossy_kinds(r"echo café\"),
+            (
+                vec![w("echo"), Space, w("café")],
+                Some(LexError {
+                    kind: LexErrorKind::TrailingBackslash,
+                    pos: 10,
+                }),
+            )
+        );
+
+        assert_eq!(
+            lossy_kinds(r"echo \"),
+            (
+                vec![w("echo"), Space],
+                Some(LexError {
+                    kind: LexErrorKind::TrailingBackslash,
+                    pos: 5,
+                }),
+            )
         );
     }
 }
