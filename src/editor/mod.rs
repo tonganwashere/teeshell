@@ -3,10 +3,11 @@ pub mod highlight;
 use std::borrow::Cow;
 use std::io;
 
+use nu_ansi_term::{Color as AnsiColor, Style};
 use reedline::{
-    Color, EditCommand, Emacs, Granularity, History, KeyCode, KeyModifiers, Keybindings, Prompt,
-    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
-    Signal, ValidationResult, Validator, default_emacs_keybindings,
+    Color, DefaultHinter, EditCommand, Emacs, Granularity, History, KeyCode, KeyModifiers,
+    Keybindings, Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline,
+    ReedlineEvent, Signal, ValidationResult, Validator, default_emacs_keybindings,
 };
 
 use crate::editor::highlight::TeeHighlighter;
@@ -152,6 +153,12 @@ pub fn build_keybindings() -> Keybindings {
     kb
 }
 
+pub fn build_hinter() -> DefaultHinter {
+    DefaultHinter::default()
+        .with_style(Style::new().fg(AnsiColor::DarkGray))
+        .with_min_chars(1)
+}
+
 fn edit(cmd: EditCommand) -> ReedlineEvent {
     ReedlineEvent::Edit(vec![cmd])
 }
@@ -168,6 +175,7 @@ impl Editor {
         let engine = Reedline::create()
             .with_history(history)
             .with_highlighter(Box::new(TeeHighlighter::new(state.clone())))
+            .with_hinter(Box::new(build_hinter()))
             .with_validator(Box::new(TeeValidator))
             .with_edit_mode(edit_mode)
             .use_bracketed_paste(cfg!(not(target_os = "windows")));
@@ -310,6 +318,55 @@ mod tests {
         assert_eq!(
             kb.find_binding(KeyModifiers::NONE, KeyCode::End),
             Some(edit(EditCommand::MoveToLineEnd { select: false }))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::NONE, KeyCode::Right),
+            Some(ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::HistoryHintComplete,
+                ReedlineEvent::MenuRight,
+                ReedlineEvent::Right,
+            ]))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Right),
+            Some(ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::HistoryHintWordComplete,
+                edit(EditCommand::MoveWordRight { select: false }),
+            ]))
+        );
+    }
+
+    #[test]
+    fn hints_latest_matching_history_entry_in_muted_gray() {
+        use reedline::{Hinter, HistoryItem};
+
+        use crate::history::{FilteredHistory, PrivacyFilter};
+
+        let mut history =
+            FilteredHistory::in_memory(16, PrivacyFilter::default()).expect("in_memory");
+        history
+            .save(HistoryItem::from_command_line("echo café latte"))
+            .expect("save 1");
+        history
+            .save(HistoryItem::from_command_line("echo café mocha"))
+            .expect("save 2");
+
+        let mut hinter = build_hinter();
+        assert_eq!(hinter.handle("", 0, &history, false, ""), "");
+        assert_eq!(
+            hinter.handle("echo café", 10, &history, false, ""),
+            " mocha"
+        );
+        assert_eq!(hinter.complete_hint(), " mocha");
+        assert_eq!(hinter.next_hint_token(), " mocha");
+
+        let colored = hinter.handle("echo café", 10, &history, true, "");
+        assert_eq!(
+            colored,
+            Style::new()
+                .fg(AnsiColor::DarkGray)
+                .paint(" mocha")
+                .to_string()
         );
     }
 }

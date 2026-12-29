@@ -289,3 +289,42 @@ fn loads_custom_prompt_and_handles_terminal_resize() {
     pty.send(b"\x04");
     assert_eq!(pty.finish().0, 0);
 }
+
+#[test]
+fn accepts_history_ghost_text_with_right_and_keeps_end_as_move() {
+    let dir = TempDir::new("ghost_text");
+    let mut pty = PtySession::spawn(&dir.0, &dir.0.join("cfg"), &dir.0.join("data"));
+
+    let pos = pty.wait_for("teesh> ", 0);
+    pty.send(b"printf 'G:%s\\n' ALPHA_HINT\r");
+    let pos = pty.wait_for("G:ALPHA_HINT", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'W:%s_%s\\n' one two\r");
+    let pos = pty.wait_for("W:one_two", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'G:%s\\n' AL\x1b[F\r");
+    let pos = pty.wait_for("G:AL\r\n", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'G:%s\\n' ALP");
+    let pos = pty.wait_for("HA_HINT", pos);
+    pty.send(b"\x1b[C\r");
+    let pos = pty.wait_for("G:ALPHA_HINT", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'W:%s_%s\\n'");
+    let pos = pty.wait_for(" one two", pos);
+    pty.send(b"\x1b[1;5C three\r");
+    let pos = pty.wait_for("W:one_three", pos);
+    let _ = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"\x04");
+    let (code, out) = pty.finish();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\x1b[90m"),
+        "expected muted dark-gray ANSI escape for ghost text"
+    );
+}
