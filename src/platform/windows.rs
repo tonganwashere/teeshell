@@ -1,5 +1,9 @@
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 pub fn setup_signals() {}
 
@@ -43,6 +47,52 @@ pub fn data_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
             .join("share")
             .join("teeshell"),
     )
+}
+
+pub struct ExecutableChecker {
+    exts: Vec<String>,
+}
+
+impl ExecutableChecker {
+    pub fn new() -> ExecutableChecker {
+        let raw = env::var("PATHEXT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| String::from(DEFAULT_PATHEXT));
+        let exts = raw
+            .split(';')
+            .filter_map(|ext| {
+                let trimmed = ext.trim();
+                trimmed
+                    .starts_with('.')
+                    .then(|| trimmed.to_ascii_lowercase())
+            })
+            .collect();
+
+        ExecutableChecker { exts }
+    }
+
+    pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
+        let name = file_name.to_str()?;
+        let lower = name.to_ascii_lowercase();
+        let matched = self.exts.iter().find(|ext| lower.ends_with(ext.as_str()))?;
+        let stem = name.get(..name.len().saturating_sub(matched.len()))?;
+
+        if stem.is_empty() {
+            return None;
+        }
+
+        let is_file = match fs::metadata(path) {
+            Ok(meta) => meta.is_file(),
+            Err(_) => fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()),
+        };
+
+        if !is_file {
+            return None;
+        }
+
+        Some(String::from(stem))
+    }
 }
 
 fn non_empty(val: Option<OsString>) -> Option<OsString> {

@@ -10,6 +10,7 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -67,6 +68,42 @@ pub fn config_file_path() -> Option<PathBuf> {
 
 pub fn history_file_path() -> Option<PathBuf> {
     imp::data_dir(&env_var_os).map(|dir| dir.join("history"))
+}
+
+pub fn find_executable(name: &str, path_var: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+
+    let paths = path_var.filter(|p| !p.is_empty());
+    which::which_in(name, paths, cwd).ok()
+}
+
+pub fn list_path_executables(path_var: Option<&str>) -> Vec<String> {
+    let Some(raw) = path_var.filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+
+    let checker = imp::ExecutableChecker::new();
+    let mut names = BTreeSet::new();
+
+    for dir in env::split_paths(raw) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            if let Some(name) = checker.command_name(&entry.path(), &entry.file_name()) {
+                names.insert(name);
+            }
+        }
+    }
+
+    names.into_iter().collect()
 }
 
 fn env_var_os(name: &str) -> Option<OsString> {
@@ -211,5 +248,64 @@ mod tests {
         let empty = lookup(&[]);
         assert_eq!(imp::config_dir(&empty), None);
         assert_eq!(imp::data_dir(&empty), None);
+    }
+
+    #[test]
+    fn finds_and_lists_executables_in_path() {
+        let dir = TempDir::new("execs");
+        let bin = dir.0.join("bin");
+        let sub = bin.join("subdir");
+        fs::create_dir_all(&sub).expect("create sub");
+
+        #[cfg(unix)]
+        let (exec_file, exec_name) = {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file = bin.join("demo_tool");
+            fs::write(&file, "#!/bin/sh\n").expect("write exec");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+            (file, "demo_tool")
+        };
+
+        #[cfg(windows)]
+        let (exec_file, exec_name) = {
+            let file = bin.join("demo_tool.cmd");
+            fs::write(&file, "@echo off\r\n").expect("write exec");
+            (file, "demo_tool")
+        };
+
+        let plain = bin.join("readme.txt");
+        fs::write(&plain, "not executable").expect("write plain");
+
+        let missing = dir.0.join("does_not_exist");
+        let sep = path_list_separator();
+        let path_var = format!(
+            "{}{sep}{}{sep}{}",
+            bin.display(),
+            missing.display(),
+            bin.display()
+        );
+
+        assert_eq!(
+            find_executable(exec_name, Some(&path_var), &dir.0),
+            Some(exec_file.clone())
+        );
+        assert_eq!(find_executable("readme.txt", Some(&path_var), &dir.0), None);
+        assert_eq!(find_executable("", Some(&path_var), &dir.0), None);
+        assert_eq!(find_executable(exec_name, Some(""), &dir.0), None);
+
+        let rel = format!(
+            ".{}{}",
+            std::path::MAIN_SEPARATOR,
+            exec_file.file_name().expect("file name").to_string_lossy()
+        );
+        assert_eq!(find_executable(&rel, None, &bin), Some(exec_file));
+
+        assert_eq!(
+            list_path_executables(Some(&path_var)),
+            vec![String::from(exec_name)]
+        );
+        assert_eq!(list_path_executables(None), Vec::<String>::new());
+        assert_eq!(list_path_executables(Some("")), Vec::<String>::new());
     }
 }

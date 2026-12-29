@@ -1,5 +1,7 @@
-use std::ffi::{OsString, c_int};
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString, c_int};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
@@ -51,6 +53,24 @@ pub fn data_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
             .join("share")
             .join("teeshell"),
     )
+}
+
+pub struct ExecutableChecker;
+
+impl ExecutableChecker {
+    pub fn new() -> ExecutableChecker {
+        ExecutableChecker
+    }
+
+    pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
+        let meta = fs::metadata(path).ok()?;
+
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+
+        file_name.to_str().map(String::from)
+    }
 }
 
 fn absolute_env(val: Option<OsString>) -> Option<PathBuf> {

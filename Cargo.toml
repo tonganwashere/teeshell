@@ -12,6 +12,7 @@ crossterm = "0.29"
 reedline = "0.54"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
+which = "8.0"
 
 [target.'cfg(unix)'.dependencies]
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
