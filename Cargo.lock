@@ -556,8 +556,6 @@ dependencies = [
  "reedline",
  "serde",
  "toml",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]

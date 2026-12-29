@@ -2,14 +2,14 @@ use std::env;
 use std::io;
 use std::panic;
 
+use reedline::History;
+
 use crate::config::{self, Config};
 use crate::editor::{Editor, ReadOutcome};
-use crate::history::file::FileHistoryStore;
-use crate::history::{History, HistoryStore};
+use crate::history::{DEFAULT_CAPACITY, FilteredHistory};
 use crate::parser::lexer::LexErrorKind;
 use crate::parser::{ParseError, ParseErrorKind, parse};
 use crate::platform;
-use crate::platform::terminal::{CrosstermTerminal, TerminalGuard};
 use crate::shell::evaluator::Shell;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -42,7 +42,17 @@ pub fn run() -> i32 {
     let config = load_config(args.safe_mode);
 
     let mut shell = Shell::new();
-    let (mut history, mut store) = init_history(&config, args.safe_mode, &mode);
+    let history = if mode == RunMode::Interactive {
+        match init_history(&config, args.safe_mode) {
+            Ok(history) => Some(history),
+            Err(err) => {
+                eprintln!("teesh: could not initialize history: {err}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     run_init_script(args.safe_mode, &mut shell);
 
@@ -52,7 +62,10 @@ pub fn run() -> i32 {
             None => shell.vars().status(),
         },
         RunMode::NonInteractive => run_non_interactive(&mut shell),
-        RunMode::Interactive => run_interactive(&mut shell, &config, &mut history, store.as_mut()),
+        RunMode::Interactive => match history {
+            Some(history) => run_interactive(&mut shell, &config, history),
+            None => 1,
+        },
     }
 }
 
@@ -120,28 +133,28 @@ fn load_config(safe_mode: bool) -> Config {
     outcome.config
 }
 
-fn init_history(
-    config: &Config,
-    safe_mode: bool,
-    mode: &RunMode,
-) -> (History, Option<FileHistoryStore>) {
+fn init_history(config: &Config, safe_mode: bool) -> io::Result<Box<dyn History>> {
     let filter = config.history.privacy_filter();
 
-    if safe_mode || !config.history.enabled || *mode != RunMode::Interactive {
-        return (History::new(filter), None);
+    if safe_mode || !config.history.enabled {
+        return Ok(Box::new(FilteredHistory::in_memory(0, filter)?));
     }
 
     let Some(path) = platform::history_file_path() else {
-        return (History::new(filter), None);
+        return Ok(Box::new(FilteredHistory::in_memory(
+            DEFAULT_CAPACITY,
+            filter,
+        )?));
     };
 
-    let store = FileHistoryStore::new(path);
-
-    match History::load_from(&store, filter.clone()) {
-        Ok(history) => (history, Some(store)),
+    match FilteredHistory::with_file(path, DEFAULT_CAPACITY, filter.clone()) {
+        Ok(history) => Ok(Box::new(history)),
         Err(err) => {
             eprintln!("teesh: could not load history: {err}");
-            (History::new(filter), Some(store))
+            Ok(Box::new(FilteredHistory::in_memory(
+                DEFAULT_CAPACITY,
+                filter,
+            )?))
         }
     }
 }
@@ -167,32 +180,15 @@ fn run_non_interactive(shell: &mut Shell) -> i32 {
     }
 }
 
-fn run_interactive(
-    shell: &mut Shell,
-    config: &Config,
-    history: &mut History,
-    mut store: Option<&mut FileHistoryStore>,
-) -> i32 {
-    let mut editor = Editor::new();
-    let mut term = CrosstermTerminal;
+fn run_interactive(shell: &mut Shell, config: &Config, history: Box<dyn History>) -> i32 {
+    let mut editor = Editor::new(history);
 
     loop {
-        let outcome = {
-            // drop raw-mode guard before running external commands
-            let _guard = match TerminalGuard::enter() {
-                Ok(guard) => guard,
-                Err(err) => {
-                    eprintln!("teesh: could not enable terminal raw mode: {err}");
-                    return 1;
-                }
-            };
-
-            match editor.read_line(&mut term, &config.prompt.text, history) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    eprintln!("teesh: could not read input: {err}");
-                    return 1;
-                }
+        let outcome = match editor.read_line(&config.prompt.text) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                eprintln!("teesh: could not read input: {err}");
+                return 1;
             }
         };
 
@@ -200,12 +196,8 @@ fn run_interactive(
             ReadOutcome::Eof => return shell.vars().status(),
             ReadOutcome::Canceled => shell.set_status(130),
             ReadOutcome::Line(line) => {
-                if config.history.enabled {
-                    let store_ref = store.as_deref_mut().map(|s| s as &mut dyn HistoryStore);
-
-                    if let Err(err) = history.record(&line, store_ref) {
-                        eprintln!("teesh: could not save history: {err}");
-                    }
+                if let Err(err) = editor.sync_history() {
+                    eprintln!("teesh: could not save history: {err}");
                 }
 
                 if let Some(code) = run_line(shell, &line) {

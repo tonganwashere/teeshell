@@ -1,16 +1,13 @@
-pub mod buffer;
-pub mod keybindings;
-pub mod reedline_adapter;
-pub mod renderer;
-
+use std::borrow::Cow;
 use std::io;
 
-use crate::editor::buffer::{Buffer, Motion};
-use crate::editor::keybindings::{Action, EditorState, resolve};
-use crate::editor::renderer::{Frame, Renderer, build_frame, build_search_frame};
-use crate::history::History;
+use reedline::{
+    Color, EditCommand, Emacs, Granularity, History, KeyCode, KeyModifiers, Keybindings, Prompt,
+    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
+    Signal, ValidationResult, Validator, default_emacs_keybindings,
+};
+
 use crate::parser;
-use crate::platform::terminal::Terminal;
 
 const CONTINUATION_PROMPT: &str = "... ";
 
@@ -21,490 +18,287 @@ pub enum ReadOutcome {
     Eof,
 }
 
-#[derive(Debug, Default)]
-pub struct Editor {
-    clipboard: String,
+pub struct TeePrompt {
+    text: String,
 }
 
-struct SearchState {
-    query: Buffer,
-    saved_text: String,
-    skip: usize,
+impl TeePrompt {
+    pub fn new(text: impl Into<String>) -> TeePrompt {
+        TeePrompt { text: text.into() }
+    }
+}
+
+impl Prompt for TeePrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.text)
+    }
+
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed(CONTINUATION_PROMPT)
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        history_search: PromptHistorySearch,
+    ) -> Cow<'_, str> {
+        let prefix = match history_search.status {
+            PromptHistorySearchStatus::Passing => "",
+            PromptHistorySearchStatus::Failing => "failing ",
+        };
+
+        Cow::Owned(format!(
+            "({prefix}reverse-search: {}) ",
+            history_search.term
+        ))
+    }
+
+    fn get_prompt_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_prompt_multiline_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_indicator_color(&self) -> Color {
+        Color::Default
+    }
+
+    fn get_prompt_right_color(&self) -> Color {
+        Color::Default
+    }
+}
+
+pub struct TeeValidator;
+
+impl Validator for TeeValidator {
+    fn validate(&self, line: &str) -> ValidationResult {
+        if parser::is_incomplete(line) {
+            ValidationResult::Incomplete
+        } else {
+            ValidationResult::Complete
+        }
+    }
+}
+
+pub fn build_keybindings() -> Keybindings {
+    let mut kb = default_emacs_keybindings();
+
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('y'),
+        edit(EditCommand::Redo),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyCode::Char('z'),
+        edit(EditCommand::Redo),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyCode::Char('c'),
+        edit(EditCommand::CopySelection),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyCode::Char('x'),
+        edit(EditCommand::CutSelection {
+            granularity: Granularity::CharWise,
+        }),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        KeyCode::Char('v'),
+        edit(EditCommand::PasteCutBufferBefore),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('v'),
+        edit(EditCommand::PasteCutBufferBefore),
+    );
+    kb.add_binding(
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+        KeyCode::Left,
+        edit(EditCommand::MoveWordLeft { select: true }),
+    );
+    kb.add_binding(
+        KeyModifiers::SHIFT | KeyModifiers::ALT,
+        KeyCode::Right,
+        edit(EditCommand::MoveWordRight { select: true }),
+    );
+    kb.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::End,
+        edit(EditCommand::MoveToLineEnd { select: false }),
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('e'),
+        edit(EditCommand::MoveToLineEnd { select: false }),
+    );
+
+    kb
+}
+
+fn edit(cmd: EditCommand) -> ReedlineEvent {
+    ReedlineEvent::Edit(vec![cmd])
+}
+
+pub struct Editor {
+    engine: Reedline,
 }
 
 impl Editor {
-    pub fn new() -> Editor {
-        Editor::default()
+    pub fn new(history: Box<dyn History>) -> Editor {
+        let edit_mode = Box::new(Emacs::new(build_keybindings()));
+        let engine = Reedline::create()
+            .with_history(history)
+            .with_validator(Box::new(TeeValidator))
+            .with_edit_mode(edit_mode)
+            .use_bracketed_paste(cfg!(not(target_os = "windows")));
+
+        Editor { engine }
     }
 
-    pub fn read_line(
-        &mut self,
-        term: &mut dyn Terminal,
-        prompt: &str,
-        history: &mut History,
-    ) -> io::Result<ReadOutcome> {
-        let mut buf = Buffer::new();
-        let mut renderer = Renderer::new();
-        let mut search: Option<SearchState> = None;
-        let (mut cols, _) = term.size()?;
+    pub fn read_line(&mut self, prompt_text: &str) -> io::Result<ReadOutcome> {
+        let prompt = TeePrompt::new(prompt_text);
 
-        history.reset_nav();
-        renderer.render(term, current_frame(prompt, &buf, &search, history, cols))?;
-
-        loop {
-            let event = term.read_event()?;
-            let state = EditorState {
-                has_selection: buf.selection().is_some(),
-                buffer_empty: buf.is_empty(),
-                in_search: search.is_some(),
-            };
-
-            let action = resolve(event, state);
-
-            if let Some(active) = search.as_mut() {
-                match action {
-                    Action::InsertChar(ch) => {
-                        active.query.insert_char(ch);
-                        active.skip = 0;
-                    }
-                    Action::Paste(text) => {
-                        active.query.insert_str(&text.replace('\n', " "));
-                        active.skip = 0;
-                    }
-                    Action::Backspace => {
-                        active.query.backspace();
-                        active.skip = 0;
-                    }
-                    Action::SearchNext => {
-                        if history
-                            .search_back(active.query.text(), active.skip + 1)
-                            .is_some()
-                        {
-                            active.skip += 1;
-                        } else {
-                            active.skip = 0;
-                        }
-                    }
-                    Action::SearchAccept => {
-                        let accepted = history
-                            .search_back(active.query.text(), active.skip)
-                            .map(String::from);
-
-                        match accepted {
-                            Some(cmd) => buf.set_text(&cmd),
-                            None => buf.set_text(&active.saved_text),
-                        }
-
-                        search = None;
-                    }
-                    Action::SearchCancel => {
-                        buf.set_text(&active.saved_text);
-                        search = None;
-                    }
-                    Action::Resize { cols: new_cols, .. } => {
-                        cols = new_cols;
-                        renderer.invalidate();
-                    }
-                    _ => {}
-                }
-
-                renderer.render(term, current_frame(prompt, &buf, &search, history, cols))?;
-                continue;
-            }
-
-            match action {
-                Action::InsertChar(ch) => {
-                    history.reset_nav();
-                    buf.insert_char(ch);
-                }
-                Action::InsertNewline => {
-                    history.reset_nav();
-                    buf.insert_char('\n');
-                }
-                Action::Paste(text) => {
-                    history.reset_nav();
-                    buf.insert_str(&text);
-                }
-                Action::Backspace => {
-                    history.reset_nav();
-                    buf.backspace();
-                }
-                Action::Delete => {
-                    history.reset_nav();
-                    buf.delete();
-                }
-                Action::DeleteWordLeft => {
-                    history.reset_nav();
-                    buf.delete_word_left();
-                }
-                Action::DeleteWordRight => {
-                    history.reset_nav();
-                    buf.delete_word_right();
-                }
-                Action::Move(motion) => apply_move(&mut buf, motion, history),
-                Action::Select(motion) => {
-                    buf.select(motion);
-                }
-                Action::Undo => {
-                    history.reset_nav();
-                    buf.undo();
-                }
-                Action::Redo => {
-                    history.reset_nav();
-                    buf.redo();
-                }
-                Action::Copy => {
-                    if let Some(selected) = buf.selected_text() {
-                        self.clipboard = String::from(selected);
-                        buf.clear_selection();
-                    }
-                }
-                Action::Cut => {
-                    if let Some(cut) = buf.cut_selection() {
-                        history.reset_nav();
-                        self.clipboard = cut;
-                    }
-                }
-                Action::PasteClipboard => {
-                    if !self.clipboard.is_empty() {
-                        history.reset_nav();
-                        buf.insert_str(&self.clipboard);
-                    }
-                }
-                Action::Escape => {
-                    buf.clear_selection();
-                }
-                Action::ClearScreen => renderer.clear_screen(term)?,
-                Action::Resize { cols: new_cols, .. } => {
-                    cols = new_cols;
-                    renderer.invalidate();
-                }
-                Action::StartSearch => {
-                    history.reset_nav();
-                    search = Some(SearchState {
-                        query: Buffer::new(),
-                        saved_text: String::from(buf.text()),
-                        skip: 0,
-                    });
-                }
-                Action::SubmitOrNewline => {
-                    if parser::is_incomplete(buf.text()) {
-                        history.reset_nav();
-                        buf.insert_char('\n');
-                    } else {
-                        if buf.clear_selection() {
-                            renderer.render(
-                                term,
-                                build_frame(prompt, CONTINUATION_PROMPT, &buf, cols),
-                            )?;
-                        }
-
-                        renderer.finish(term)?;
-                        return Ok(ReadOutcome::Line(String::from(buf.text())));
-                    }
-                }
-                Action::CancelLine => {
-                    renderer.finish(term)?;
-                    return Ok(ReadOutcome::Canceled);
-                }
-                Action::Exit => {
-                    renderer.finish(term)?;
-                    return Ok(ReadOutcome::Eof);
-                }
-                Action::SearchNext | Action::SearchAccept | Action::SearchCancel | Action::Noop => {
-                }
-            }
-
-            renderer.render(term, current_frame(prompt, &buf, &search, history, cols))?;
+        match self.engine.read_line(&prompt)? {
+            Signal::Success(line) => Ok(ReadOutcome::Line(line)),
+            Signal::CtrlC(_) => Ok(ReadOutcome::Canceled),
+            Signal::CtrlD => Ok(ReadOutcome::Eof),
+            _ => Ok(ReadOutcome::Canceled),
         }
     }
-}
 
-fn current_frame(
-    prompt: &str,
-    buf: &Buffer,
-    search: &Option<SearchState>,
-    history: &History,
-    cols: u16,
-) -> Frame {
-    if let Some(active) = search {
-        let matched = history.search_back(active.query.text(), active.skip);
-        return build_search_frame(&active.query, matched, cols);
-    }
-
-    build_frame(prompt, CONTINUATION_PROMPT, buf, cols)
-}
-
-fn apply_move(buf: &mut Buffer, motion: Motion, history: &mut History) {
-    match motion {
-        Motion::Left => {
-            buf.move_left();
-        }
-        Motion::Right => {
-            buf.move_right();
-        }
-        Motion::LineStart => buf.move_line_start(),
-        Motion::LineEnd => buf.move_line_end(),
-        Motion::WordLeft => {
-            buf.move_word_left();
-        }
-        Motion::WordRight => {
-            buf.move_word_right();
-        }
-        Motion::Up => {
-            if !buf.move_up()
-                && let Some(entry) = history.older(buf.text())
-            {
-                buf.set_text(entry);
-            }
-        }
-        Motion::Down => {
-            if !buf.move_down()
-                && let Some(entry) = history.newer()
-            {
-                buf.set_text(entry);
-            }
-        }
+    pub fn sync_history(&mut self) -> io::Result<()> {
+        self.engine.sync_history()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-
     use super::*;
-    use crate::history::{HistoryEntry, PrivacyFilter};
-    use crate::platform::terminal::{InputEvent, KeyCode, KeyEvent, KeyModifiers, TermOp};
 
-    struct ScriptedTerminal {
-        events: VecDeque<InputEvent>,
-        draws: Vec<Vec<TermOp>>,
-        cols: u16,
+    #[test]
+    fn renders_prompt_continuation_and_search_indicators() {
+        let prompt = TeePrompt::new("teesh> ");
+
+        assert_eq!(prompt.render_prompt_left(), "teesh> ");
+        assert_eq!(prompt.render_prompt_right(), "");
+        assert_eq!(prompt.render_prompt_indicator(PromptEditMode::Emacs), "");
+        assert_eq!(prompt.render_prompt_multiline_indicator(), "... ");
+
+        let passing =
+            PromptHistorySearch::new(PromptHistorySearchStatus::Passing, String::from("git"));
+        assert_eq!(
+            prompt.render_prompt_history_search_indicator(passing),
+            "(reverse-search: git) "
+        );
+
+        let failing =
+            PromptHistorySearch::new(PromptHistorySearchStatus::Failing, String::from("zzz"));
+        assert_eq!(
+            prompt.render_prompt_history_search_indicator(failing),
+            "(failing reverse-search: zzz) "
+        );
     }
 
-    impl ScriptedTerminal {
-        fn new(events: Vec<InputEvent>) -> ScriptedTerminal {
-            ScriptedTerminal {
-                events: VecDeque::from(events),
-                draws: Vec::new(),
-                cols: 80,
-            }
+    #[test]
+    fn validates_complete_and_incomplete_shell_inputs() {
+        let validator = TeeValidator;
+
+        for complete in ["", "echo hi", "echo 'ok' | wc -l", "echo >"] {
+            assert!(
+                matches!(validator.validate(complete), ValidationResult::Complete),
+                "expected complete for {complete:?}"
+            );
+        }
+
+        for incomplete in [
+            "echo 'unclosed",
+            "echo \"unclosed",
+            "echo hi |",
+            "echo hi &&",
+            "echo $(pwd",
+            "echo hi \\",
+        ] {
+            assert!(
+                matches!(validator.validate(incomplete), ValidationResult::Incomplete),
+                "expected incomplete for {incomplete:?}"
+            );
         }
     }
 
-    impl Terminal for ScriptedTerminal {
-        fn size(&self) -> io::Result<(u16, u16)> {
-            Ok((self.cols, 24))
-        }
-
-        fn read_event(&mut self) -> io::Result<InputEvent> {
-            self.events
-                .pop_front()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no more events"))
-        }
-
-        fn draw(&mut self, ops: &[TermOp]) -> io::Result<()> {
-            self.draws.push(ops.to_vec());
-            Ok(())
-        }
-    }
-
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> InputEvent {
-        InputEvent::Key(KeyEvent { code, modifiers })
-    }
-
-    fn plain(ch: char) -> InputEvent {
-        key(KeyCode::Char(ch), KeyModifiers::NONE)
-    }
-
-    fn ctrl(ch: char) -> InputEvent {
-        key(
-            KeyCode::Char(ch),
-            KeyModifiers {
-                ctrl: true,
-                ..KeyModifiers::NONE
-            },
-        )
-    }
-
-    fn seeded_history(cmds: &[&str]) -> History {
-        let entries = cmds
-            .iter()
-            .enumerate()
-            .map(|(i, cmd)| HistoryEntry {
-                timestamp: i as u64 + 1,
-                command: String::from(*cmd),
-            })
-            .collect();
-
-        History::from_entries(entries, PrivacyFilter::default())
-    }
-
     #[test]
-    fn edits_pastes_undoes_and_submits_multiline_line() {
-        let mut events: Vec<InputEvent> = "echo 'hi".chars().map(plain).collect();
-        events.extend([
-            key(KeyCode::Enter, KeyModifiers::NONE),
-            InputEvent::Paste(String::from("there'")),
-            plain('!'),
-            ctrl('z'),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ]);
+    fn applies_vscode_and_shell_keybinding_overrides() {
+        let kb = build_keybindings();
 
-        let mut term = ScriptedTerminal::new(events);
-        let mut editor = Editor::new();
-        let mut history = History::default();
-
-        let out = editor
-            .read_line(&mut term, "teesh> ", &mut history)
-            .expect("read line");
-        assert_eq!(out, ReadOutcome::Line(String::from("echo 'hi\nthere'")));
-    }
-
-    #[test]
-    fn copies_cuts_pastes_and_persists_clipboard_across_prompts() {
-        let ctrl_shift = KeyModifiers {
-            ctrl: true,
-            shift: true,
-            alt: false,
-        };
-
-        let mut first: Vec<InputEvent> = "echo hi".chars().map(plain).collect();
-        first.extend([key(KeyCode::Left, ctrl_shift), ctrl('c'), ctrl('c')]);
-
-        let mut term = ScriptedTerminal::new(first);
-        let mut editor = Editor::new();
-        let mut history = History::default();
         assert_eq!(
-            editor
-                .read_line(&mut term, "teesh> ", &mut history)
-                .expect("cancel"),
-            ReadOutcome::Canceled
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('z')),
+            Some(edit(EditCommand::Undo))
         );
-
-        let second = vec![
-            ctrl('v'),
-            plain('!'),
-            key(KeyCode::Left, ctrl_shift),
-            ctrl('x'),
-            ctrl('v'),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ];
-        let mut term2 = ScriptedTerminal::new(second);
         assert_eq!(
-            editor
-                .read_line(&mut term2, "teesh> ", &mut history)
-                .expect("paste"),
-            ReadOutcome::Line(String::from("hi!"))
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('y')),
+            Some(edit(EditCommand::Redo))
         );
-    }
-
-    #[test]
-    fn handles_eof_clear_screen_delete_and_resize() {
-        let mut eof_term = ScriptedTerminal::new(vec![ctrl('d')]);
-        let mut editor = Editor::new();
-        let mut history = History::default();
         assert_eq!(
-            editor
-                .read_line(&mut eof_term, "teesh> ", &mut history)
-                .expect("eof"),
-            ReadOutcome::Eof
+            kb.find_binding(
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyCode::Char('z')
+            ),
+            Some(edit(EditCommand::Redo))
         );
-
-        let events = vec![
-            plain('a'),
-            plain('b'),
-            key(KeyCode::Left, KeyModifiers::NONE),
-            ctrl('d'),
-            ctrl('l'),
-            InputEvent::Resize { cols: 40, rows: 10 },
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ];
-        let mut term = ScriptedTerminal::new(events);
         assert_eq!(
-            editor
-                .read_line(&mut term, "teesh> ", &mut history)
-                .expect("line"),
-            ReadOutcome::Line(String::from("a"))
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('c')),
+            Some(ReedlineEvent::CtrlC)
         );
-        assert!(
-            term.draws
-                .iter()
-                .any(|ops| ops.contains(&TermOp::ClearScreen))
+        assert_eq!(
+            kb.find_binding(
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyCode::Char('c')
+            ),
+            Some(edit(EditCommand::CopySelection))
         );
-    }
-
-    #[test]
-    fn navigates_history_after_multiline_edges_and_restores_draft() {
-        let alt_enter = key(
-            KeyCode::Enter,
-            KeyModifiers {
-                alt: true,
-                ..KeyModifiers::NONE
-            },
+        assert_eq!(
+            kb.find_binding(
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyCode::Char('x')
+            ),
+            Some(edit(EditCommand::CutSelection {
+                granularity: Granularity::CharWise,
+            }))
         );
-        let up = || key(KeyCode::Up, KeyModifiers::NONE);
-        let down = || key(KeyCode::Down, KeyModifiers::NONE);
-
-        let mut events: Vec<InputEvent> = "line1".chars().map(plain).collect();
-        events.push(alt_enter);
-        events.extend("line2".chars().map(plain));
-        events.extend([up(), up(), down(), key(KeyCode::Enter, KeyModifiers::NONE)]);
-
-        let mut term = ScriptedTerminal::new(events);
-        let mut editor = Editor::new();
-        let mut history = seeded_history(&["git status", "cargo test"]);
-
-        let out = editor
-            .read_line(&mut term, "teesh> ", &mut history)
-            .expect("draft restored");
-        assert_eq!(out, ReadOutcome::Line(String::from("line1\nline2")));
-
-        let recall = vec![up(), up(), key(KeyCode::Enter, KeyModifiers::NONE)];
-        let mut term2 = ScriptedTerminal::new(recall);
-        let out2 = editor
-            .read_line(&mut term2, "teesh> ", &mut history)
-            .expect("older history");
-        assert_eq!(out2, ReadOutcome::Line(String::from("git status")));
-    }
-
-    #[test]
-    fn searches_history_with_ctrl_r_cycles_accepts_and_cancels() {
-        let enter = || key(KeyCode::Enter, KeyModifiers::NONE);
-        let esc = || key(KeyCode::Esc, KeyModifiers::NONE);
-
-        let mut history = seeded_history(&["git status", "cargo test", "git diff"]);
-        let mut editor = Editor::new();
-
-        let events = vec![
-            ctrl('r'),
-            plain('g'),
-            plain('i'),
-            plain('t'),
-            ctrl('r'),
-            enter(),
-            enter(),
-        ];
-        let mut term = ScriptedTerminal::new(events);
-        let out = editor
-            .read_line(&mut term, "teesh> ", &mut history)
-            .expect("accept second match");
-        assert_eq!(out, ReadOutcome::Line(String::from("git status")));
-
-        let cancel_events = vec![
-            plain('k'),
-            plain('e'),
-            plain('e'),
-            plain('p'),
-            ctrl('r'),
-            plain('z'),
-            esc(),
-            enter(),
-        ];
-        let mut term2 = ScriptedTerminal::new(cancel_events);
-        let out2 = editor
-            .read_line(&mut term2, "teesh> ", &mut history)
-            .expect("cancel restores draft");
-        assert_eq!(out2, ReadOutcome::Line(String::from("keep")));
+        assert_eq!(
+            kb.find_binding(
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyCode::Char('v')
+            ),
+            Some(edit(EditCommand::PasteCutBufferBefore))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('v')),
+            Some(edit(EditCommand::PasteCutBufferBefore))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::SHIFT, KeyCode::Left),
+            Some(edit(EditCommand::MoveLeft { select: true }))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::SHIFT | KeyModifiers::ALT, KeyCode::Right),
+            Some(edit(EditCommand::MoveWordRight { select: true }))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::NONE, KeyCode::End),
+            Some(edit(EditCommand::MoveToLineEnd { select: false }))
+        );
     }
 }

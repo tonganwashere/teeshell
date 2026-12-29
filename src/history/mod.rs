@@ -1,9 +1,13 @@
-pub mod file;
-pub mod reedline_store;
-
-use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+
+use reedline::{
+    CommandLineSearch, FileBackedHistory, History, HistoryItem, HistoryItemId, HistorySessionId,
+    Result, SearchQuery,
+};
+
+pub const DEFAULT_CAPACITY: usize = 10_000;
 
 const SECRET_KEYWORDS: &[&str] = &[
     "PASSWORD",
@@ -14,17 +18,6 @@ const SECRET_KEYWORDS: &[&str] = &[
     "APIKEY",
     "PRIVATE_KEY",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub timestamp: u64,
-    pub command: String,
-}
-
-pub trait HistoryStore {
-    fn load(&self) -> io::Result<Vec<HistoryEntry>>;
-    fn append(&mut self, entry: &HistoryEntry) -> io::Result<()>;
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivacyFilter {
@@ -71,158 +64,130 @@ impl PrivacyFilter {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct History {
-    entries: Vec<HistoryEntry>,
+pub struct FilteredHistory {
+    inner: FileBackedHistory,
     filter: PrivacyFilter,
-    nav_index: Option<usize>,
-    draft: String,
 }
 
-impl History {
-    pub fn new(filter: PrivacyFilter) -> History {
-        History {
-            entries: Vec::new(),
+impl FilteredHistory {
+    pub fn in_memory(capacity: usize, filter: PrivacyFilter) -> Result<FilteredHistory> {
+        Ok(FilteredHistory {
+            inner: FileBackedHistory::new(capacity)?,
             filter,
-            nav_index: None,
-            draft: String::new(),
-        }
+        })
     }
 
-    pub fn from_entries(raw: Vec<HistoryEntry>, filter: PrivacyFilter) -> History {
-        let mut seen = HashSet::new();
-        let mut deduped = Vec::new();
+    pub fn with_file(
+        path: PathBuf,
+        capacity: usize,
+        filter: PrivacyFilter,
+    ) -> Result<FilteredHistory> {
+        prepare_private_file(&path)?;
 
-        for entry in raw.into_iter().rev() {
-            if seen.insert(entry.command.clone()) {
-                deduped.push(entry);
-            }
-        }
-
-        deduped.reverse();
-
-        History {
-            entries: deduped,
+        Ok(FilteredHistory {
+            inner: FileBackedHistory::with_file(capacity, path)?,
             filter,
-            nav_index: None,
-            draft: String::new(),
-        }
+        })
     }
+}
 
-    pub fn load_from(store: &dyn HistoryStore, filter: PrivacyFilter) -> io::Result<History> {
-        let entries = store.load()?;
-        Ok(History::from_entries(entries, filter))
-    }
-
-    pub fn entries(&self) -> &[HistoryEntry] {
-        &self.entries
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn push(&mut self, command: &str, timestamp: u64) -> Option<HistoryEntry> {
-        self.reset_nav();
-
-        if self.filter.should_ignore(command) {
-            return None;
+impl History for FilteredHistory {
+    fn save(&mut self, item: HistoryItem) -> Result<HistoryItem> {
+        if self.filter.should_ignore(&item.command_line) {
+            return Ok(HistoryItem { id: None, ..item });
         }
 
-        if self.entries.last().is_some_and(|e| e.command == command) {
-            return None;
-        }
+        self.inner.save(item)
+    }
 
-        if let Some(pos) = self.entries.iter().rposition(|e| e.command == command) {
-            self.entries.remove(pos);
-        }
+    fn load(&self, id: HistoryItemId) -> Result<HistoryItem> {
+        self.inner.load(id)
+    }
 
-        let entry = HistoryEntry {
-            timestamp,
-            command: String::from(command),
+    fn count(&self, query: SearchQuery) -> Result<i64> {
+        Ok(self.search(query)?.len() as i64)
+    }
+
+    fn search(&self, mut query: SearchQuery) -> Result<Vec<HistoryItem>> {
+        let needle = match &query.filter.command_line {
+            Some(CommandLineSearch::Substring(needle)) => needle.to_lowercase(),
+            _ => return self.inner.search(query),
         };
-        self.entries.push(entry.clone());
-        Some(entry)
+
+        query.filter.command_line = None;
+        let limit = query.limit.take();
+        let mut items: Vec<HistoryItem> = self
+            .inner
+            .search(query)?
+            .into_iter()
+            .filter(|item| item.command_line.to_lowercase().contains(&needle))
+            .collect();
+
+        if let Some(limit) = limit {
+            items.truncate(limit.max(0) as usize);
+        }
+
+        Ok(items)
     }
 
-    pub fn record(
+    fn update(
         &mut self,
-        command: &str,
-        store: Option<&mut dyn HistoryStore>,
-    ) -> io::Result<bool> {
-        let Some(entry) = self.push(command, now_unix_secs()) else {
-            return Ok(false);
-        };
-
-        if let Some(store) = store {
-            store.append(&entry)?;
-        }
-
-        Ok(true)
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> Result<()> {
+        self.inner.update(id, updater)
     }
 
-    pub fn older(&mut self, current: &str) -> Option<&str> {
-        if self.entries.is_empty() {
-            return None;
-        }
-
-        let next_idx = match self.nav_index {
-            None => {
-                self.draft.clear();
-                self.draft.push_str(current);
-                self.entries.len() - 1
-            }
-            Some(0) => return None,
-            Some(idx) => idx - 1,
-        };
-
-        self.nav_index = Some(next_idx);
-        Some(&self.entries[next_idx].command)
+    fn clear(&mut self) -> Result<()> {
+        self.inner.clear()
     }
 
-    pub fn newer(&mut self) -> Option<&str> {
-        let idx = self.nav_index?;
-
-        if idx + 1 < self.entries.len() {
-            self.nav_index = Some(idx + 1);
-            return Some(&self.entries[idx + 1].command);
-        }
-
-        self.nav_index = None;
-        Some(&self.draft)
+    fn delete(&mut self, id: HistoryItemId) -> Result<()> {
+        self.inner.delete(id)
     }
 
-    pub fn reset_nav(&mut self) {
-        self.nav_index = None;
-        self.draft.clear();
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
     }
 
-    pub fn search_back(&self, query: &str, skip: usize) -> Option<&str> {
-        let needle = query.to_lowercase();
-        let mut matched = 0;
-
-        for entry in self.entries.iter().rev() {
-            if needle.is_empty() || entry.command.to_lowercase().contains(&needle) {
-                if matched == skip {
-                    return Some(&entry.command);
-                }
-
-                matched += 1;
-            }
-        }
-
-        None
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner.session()
     }
 }
 
-pub fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+fn prepare_private_file(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir(parent)?;
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    opts.open(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 fn looks_like_secret(cmd: &str) -> bool {
@@ -275,28 +240,35 @@ fn has_secret_keyword(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use reedline::SearchDirection;
+
     use super::*;
 
-    struct FakeStore {
-        entries: Vec<HistoryEntry>,
-    }
+    struct TempDir(PathBuf);
 
-    impl HistoryStore for FakeStore {
-        fn load(&self) -> io::Result<Vec<HistoryEntry>> {
-            Ok(self.entries.clone())
-        }
-
-        fn append(&mut self, entry: &HistoryEntry) -> io::Result<()> {
-            self.entries.push(entry.clone());
-            Ok(())
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let path =
+                std::env::temp_dir().join(format!("teesh_hist_{}_{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
         }
     }
 
-    fn entry(ts: u64, cmd: &str) -> HistoryEntry {
-        HistoryEntry {
-            timestamp: ts,
-            command: String::from(cmd),
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn saved_commands(history: &dyn History) -> Vec<String> {
+        history
+            .search(SearchQuery::everything(SearchDirection::Forward, None))
+            .expect("search")
+            .into_iter()
+            .map(|item| item.command_line)
+            .collect()
     }
 
     #[test]
@@ -336,49 +308,76 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_to_most_recent_and_syncs_store() {
-        let mut store = FakeStore {
-            entries: vec![entry(1, "ls"), entry(2, "pwd"), entry(3, "ls")],
-        };
+    fn skips_ignored_commands_and_saves_normal_ones() {
+        let mut filter = PrivacyFilter::default();
+        filter.extra_patterns.push(String::from("corp-token"));
 
-        let mut history = History::load_from(&store, PrivacyFilter::default()).expect("load");
-        assert_eq!(history.entries(), &[entry(2, "pwd"), entry(3, "ls")]);
+        let mut history = FilteredHistory::in_memory(100, filter).expect("in_memory");
 
-        assert!(!history.record("ls", Some(&mut store)).expect("dup"));
-        assert!(!history.record(" secret", Some(&mut store)).expect("space"));
-        assert!(history.record("pwd", Some(&mut store)).expect("new"));
+        let blocked = ["", " secret", "API_KEY=abc curl x", "echo my-CORP-TOKEN"];
 
-        assert_eq!(history.len(), 2);
-        assert_eq!(history.entries()[0].command, "ls");
-        assert_eq!(history.entries()[1].command, "pwd");
-        assert_eq!(store.entries.len(), 4);
+        for cmd in blocked {
+            let out = history
+                .save(HistoryItem::from_command_line(cmd))
+                .expect("save blocked");
+            assert_eq!(out.id, None, "should not save {cmd:?}");
+        }
+
+        let kept = history
+            .save(HistoryItem::from_command_line("echo hello"))
+            .expect("save allowed");
+        assert!(kept.id.is_some());
+        assert_eq!(saved_commands(&history), vec!["echo hello"]);
+
+        let found = history
+            .search(SearchQuery::all_that_contain_rev(String::from("HELLO")))
+            .expect("case-insensitive search");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].command_line, "echo hello");
+
+        let miss = history
+            .search(SearchQuery::last_with_prefix(String::from("git"), None))
+            .expect("prefix search");
+        assert!(miss.is_empty());
     }
 
     #[test]
-    fn navigates_history_preserving_draft_and_searches_backwards() {
-        let mut history = History::from_entries(
-            vec![
-                entry(1, "git status"),
-                entry(2, "cargo test"),
-                entry(3, "git diff"),
-            ],
-            PrivacyFilter::default(),
+    fn persists_multiline_history_privately_across_sessions() {
+        let dir = TempDir::new("persist");
+        let path = dir.0.join("nested").join("history");
+
+        {
+            let mut h1 = FilteredHistory::with_file(
+                path.clone(),
+                DEFAULT_CAPACITY,
+                PrivacyFilter::default(),
+            )
+            .expect("open h1");
+
+            h1.save(HistoryItem::from_command_line("echo café"))
+                .expect("save 1");
+            h1.save(HistoryItem::from_command_line(" secret"))
+                .expect("save secret");
+            h1.save(HistoryItem::from_command_line("echo 'line 1\nline 2'"))
+                .expect("save multiline");
+            h1.sync().expect("sync");
+        }
+
+        let h2 =
+            FilteredHistory::with_file(path.clone(), DEFAULT_CAPACITY, PrivacyFilter::default())
+                .expect("open h2");
+
+        assert_eq!(
+            saved_commands(&h2),
+            vec!["echo café", "echo 'line 1\nline 2'"]
         );
 
-        assert_eq!(history.newer(), None);
-        assert_eq!(history.older("echo draft"), Some("git diff"));
-        assert_eq!(history.older("ignored"), Some("cargo test"));
-        assert_eq!(history.older("ignored"), Some("git status"));
-        assert_eq!(history.older("ignored"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
 
-        assert_eq!(history.newer(), Some("cargo test"));
-        assert_eq!(history.newer(), Some("git diff"));
-        assert_eq!(history.newer(), Some("echo draft"));
-        assert_eq!(history.newer(), None);
-
-        assert_eq!(history.search_back("GIT", 0), Some("git diff"));
-        assert_eq!(history.search_back("GIT", 1), Some("git status"));
-        assert_eq!(history.search_back("GIT", 2), None);
-        assert_eq!(history.search_back("", 0), Some("git diff"));
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }
