@@ -30,7 +30,7 @@ impl Drop for TempDir {
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child: Box<dyn Child + Send + Sync>,
     output: Arc<(Mutex<String>, Condvar)>,
     reader_thread: Option<JoinHandle<()>>,
@@ -58,17 +58,38 @@ impl PtySession {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().expect("clone reader");
-        let writer = pair.master.take_writer().expect("take writer");
+        let writer = Arc::new(Mutex::new(Some(
+            pair.master.take_writer().expect("take writer"),
+        )));
+        let writer_clone = Arc::clone(&writer);
         let output = Arc::new((Mutex::new(String::new()), Condvar::new()));
         let out_clone = Arc::clone(&output);
 
         let reader_thread = thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut dsr_scan = Vec::new();
 
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // reply to dsr cursor query
+                        dsr_scan.extend_from_slice(&buf[..n]);
+                        let queries = dsr_scan.windows(4).filter(|w| *w == b"\x1b[6n").count();
+                        let keep = dsr_scan.len().saturating_sub(3);
+                        dsr_scan.drain(..keep);
+
+                        if queries > 0
+                            && let Ok(mut guard) = writer_clone.lock()
+                            && let Some(w) = guard.as_mut()
+                        {
+                            for _ in 0..queries {
+                                let _ = w.write_all(b"\x1b[1;1R");
+                            }
+
+                            let _ = w.flush();
+                        }
+
                         let chunk = String::from_utf8_lossy(&buf[..n]);
                         let (lock, cvar) = &*out_clone;
 
@@ -83,7 +104,7 @@ impl PtySession {
 
         PtySession {
             master: pair.master,
-            writer: Some(writer),
+            writer,
             child,
             output,
             reader_thread: Some(reader_thread),
@@ -91,7 +112,8 @@ impl PtySession {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        let writer = self.writer.as_mut().expect("pty writer open");
+        let mut guard = self.writer.lock().expect("lock pty writer");
+        let writer = guard.as_mut().expect("pty writer open");
         writer.write_all(bytes).expect("write to pty");
         writer.flush().expect("flush pty");
     }
@@ -135,7 +157,7 @@ impl PtySession {
 
     fn finish(mut self) -> (u32, String) {
         let status = self.child.wait().expect("wait for teesh");
-        drop(self.writer.take());
+        let _ = self.writer.lock().expect("lock pty writer").take();
         drop(self.master);
 
         if let Some(handle) = self.reader_thread.take() {

@@ -66,13 +66,13 @@ pub struct LoadOutcome {
     pub warning: Option<String>,
 }
 
-pub fn parse(input: &str) -> Result<Config, String> {
+fn parse(input: &str) -> Result<Config, String> {
     let config: Config = toml::from_str(input).map_err(|err| err.to_string())?;
     validate(&config)?;
     Ok(config)
 }
 
-pub fn load_from_str(input: &str, source: &str) -> LoadOutcome {
+fn load_from_str(input: &str, source: &str) -> LoadOutcome {
     match parse(input) {
         Ok(config) => LoadOutcome {
             config,
@@ -112,6 +112,12 @@ pub fn load_file(path: &Path) -> LoadOutcome {
 fn validate(config: &Config) -> Result<(), String> {
     if config.prompt.text.is_empty() {
         return Err(String::from("prompt.text cannot be empty"));
+    }
+
+    if config.prompt.text.chars().any(char::is_control) {
+        return Err(String::from(
+            "prompt.text cannot contain control characters",
+        ));
     }
 
     if config.history.ignore_patterns.iter().any(|p| p.is_empty()) {
@@ -199,6 +205,16 @@ ignore_patterns = ["corp-token"]
                 .expect("empty prompt")
                 .contains("prompt.text cannot be empty")
         );
+
+        for bad in ["\"bad\\u001b> \"", "\"line1\\nline2> \""] {
+            let ctrl = load_from_str(&format!("[prompt]\ntext = {bad}"), "config.toml");
+            assert_eq!(ctrl.config, Config::default());
+            assert!(
+                ctrl.warning
+                    .expect("control char warning")
+                    .contains("control characters")
+            );
+        }
 
         let empty_pat = load_from_str("[history]\nignore_patterns = ['']", "config.toml");
         assert_eq!(empty_pat.config, Config::default());

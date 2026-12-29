@@ -13,9 +13,9 @@ use crate::platform;
 use crate::shell::evaluator::Shell;
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct CliArgs {
-    pub safe_mode: bool,
-    pub command: Option<String>,
+struct CliArgs {
+    safe_mode: bool,
+    command: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,8 +54,6 @@ pub fn run() -> i32 {
         None
     };
 
-    run_init_script(args.safe_mode, &mut shell);
-
     match mode {
         RunMode::Command(cmd) => match run_line(&mut shell, &cmd) {
             Some(code) => code,
@@ -69,7 +67,7 @@ pub fn run() -> i32 {
     }
 }
 
-pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
+fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut out = CliArgs::default();
     let mut idx = 0;
 
@@ -80,6 +78,10 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 idx += 1;
             }
             "-c" => {
+                if out.command.is_some() {
+                    return Err(String::from("-c specified more than once"));
+                }
+
                 let Some(cmd) = args.get(idx + 1) else {
                     return Err(String::from("-c requires a command"));
                 };
@@ -158,8 +160,6 @@ fn init_history(config: &Config, safe_mode: bool) -> io::Result<Box<dyn History>
         }
     }
 }
-
-fn run_init_script(_safe_mode: bool, _shell: &mut Shell) {}
 
 fn run_non_interactive(shell: &mut Shell) -> i32 {
     loop {
@@ -289,6 +289,7 @@ mod tests {
         );
 
         assert!(parse_args(&strs(&["-c"])).is_err());
+        assert!(parse_args(&strs(&["-c", "a", "-c", "b"])).is_err());
         assert!(parse_args(&strs(&["--bogus"])).is_err());
     }
 
