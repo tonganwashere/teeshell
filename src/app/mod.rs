@@ -184,6 +184,8 @@ fn run_interactive(shell: &mut Shell, config: &Config, history: Box<dyn History>
     let mut editor = Editor::new(history);
 
     loop {
+        editor.update_state(shell.snapshot());
+
         let outcome = match editor.read_line(&config.prompt.text) {
             Ok(outcome) => outcome,
             Err(err) => {

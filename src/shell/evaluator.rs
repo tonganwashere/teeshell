@@ -5,6 +5,7 @@ use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
 use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Word};
 use crate::platform;
+use crate::shell::ShellSnapshot;
 use crate::shell::builtins::{is_builtin, run_builtin};
 use crate::shell::expand::{ExpandError, expand_word_with};
 use crate::shell::variables::{Value, Vars};
@@ -65,6 +66,15 @@ impl Shell {
 
     pub fn set_status(&mut self, code: i32) {
         self.vars.set_status(code);
+    }
+
+    pub fn snapshot(&self) -> ShellSnapshot {
+        ShellSnapshot {
+            cwd: self.cwd.clone(),
+            path: self.vars.path_value(),
+            home: self.vars.home_dir(),
+            var_names: self.vars.names(),
+        }
     }
 
     pub fn eval_program(&mut self, program: &Program) -> EvalOutcome {

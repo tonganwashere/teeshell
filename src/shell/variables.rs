@@ -130,6 +130,40 @@ impl Vars {
         out
     }
 
+    pub fn names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.values.keys().cloned().collect();
+        out.push(String::from("status"));
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn path_value(&self) -> Option<String> {
+        let value = self.values.get("PATH").or_else(|| {
+            self.values
+                .iter()
+                .find(|(k, _)| platform::is_path_var(k))
+                .map(|(_, v)| v)
+        })?;
+
+        let joined = value.join_with(platform::path_list_separator());
+        (!joined.is_empty()).then_some(joined)
+    }
+
+    pub fn home_dir(&self) -> Option<String> {
+        for key in ["HOME", "USERPROFILE"] {
+            if let Some(value) = self.get(key) {
+                let path = value.to_joined();
+
+                if !path.is_empty() {
+                    return Some(path);
+                }
+            }
+        }
+
+        None
+    }
+
     pub fn status(&self) -> i32 {
         self.last_status
     }

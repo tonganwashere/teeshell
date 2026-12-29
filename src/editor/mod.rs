@@ -8,6 +8,7 @@ use reedline::{
 };
 
 use crate::parser;
+use crate::shell::{SharedSnapshot, ShellSnapshot};
 
 const CONTINUATION_PROMPT: &str = "... ";
 
@@ -154,10 +155,12 @@ fn edit(cmd: EditCommand) -> ReedlineEvent {
 
 pub struct Editor {
     engine: Reedline,
+    state: SharedSnapshot,
 }
 
 impl Editor {
     pub fn new(history: Box<dyn History>) -> Editor {
+        let state = SharedSnapshot::default();
         let edit_mode = Box::new(Emacs::new(build_keybindings()));
         let engine = Reedline::create()
             .with_history(history)
@@ -165,7 +168,11 @@ impl Editor {
             .with_edit_mode(edit_mode)
             .use_bracketed_paste(cfg!(not(target_os = "windows")));
 
-        Editor { engine }
+        Editor { engine, state }
+    }
+
+    pub fn update_state(&self, snapshot: ShellSnapshot) {
+        self.state.update(snapshot);
     }
 
     pub fn read_line(&mut self, prompt_text: &str) -> io::Result<ReadOutcome> {

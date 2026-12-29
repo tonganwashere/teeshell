@@ -28,8 +28,10 @@ impl BuiltinResult {
     }
 }
 
+pub const BUILTIN_NAMES: &[&str] = &["cd", "set", "export", "unset", "exit"];
+
 pub fn is_builtin(name: &str) -> bool {
-    matches!(name, "cd" | "set" | "export" | "unset" | "exit")
+    BUILTIN_NAMES.contains(&name)
 }
 
 pub fn run_builtin(
@@ -50,7 +52,7 @@ pub fn run_builtin(
 
 fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinResult {
     let raw = match args {
-        [] => match home_dir(vars) {
+        [] => match vars.home_dir() {
             Some(home) => home,
             None => return BuiltinResult::err(String::from("cd: home directory not set\n")),
         },
@@ -78,20 +80,6 @@ fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinRes
     );
     *cwd = next;
     BuiltinResult::ok()
-}
-
-fn home_dir(vars: &Vars) -> Option<String> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = vars.get(key) {
-            let path = value.to_joined();
-
-            if !path.is_empty() {
-                return Some(path);
-            }
-        }
-    }
-
-    None
 }
 
 fn builtin_set(args: &[String], vars: &mut Vars) -> BuiltinResult {
