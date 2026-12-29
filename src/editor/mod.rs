@@ -1,3 +1,5 @@
+pub mod highlight;
+
 use std::borrow::Cow;
 use std::io;
 
@@ -7,6 +9,7 @@ use reedline::{
     Signal, ValidationResult, Validator, default_emacs_keybindings,
 };
 
+use crate::editor::highlight::TeeHighlighter;
 use crate::parser;
 use crate::shell::{SharedSnapshot, ShellSnapshot};
 
@@ -164,6 +167,7 @@ impl Editor {
         let edit_mode = Box::new(Emacs::new(build_keybindings()));
         let engine = Reedline::create()
             .with_history(history)
+            .with_highlighter(Box::new(TeeHighlighter::new(state.clone())))
             .with_validator(Box::new(TeeValidator))
             .with_edit_mode(edit_mode)
             .use_bracketed_paste(cfg!(not(target_os = "windows")));

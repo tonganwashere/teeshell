@@ -14,15 +14,24 @@ pub struct ShellSnapshot {
     pub var_names: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+struct SnapshotInner {
+    version: u64,
+    snapshot: ShellSnapshot,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SharedSnapshot {
-    inner: Arc<RwLock<ShellSnapshot>>,
+    inner: Arc<RwLock<SnapshotInner>>,
 }
 
 impl SharedSnapshot {
     pub fn new(snapshot: ShellSnapshot) -> SharedSnapshot {
         SharedSnapshot {
-            inner: Arc::new(RwLock::new(snapshot)),
+            inner: Arc::new(RwLock::new(SnapshotInner {
+                version: 0,
+                snapshot,
+            })),
         }
     }
 
@@ -31,15 +40,20 @@ impl SharedSnapshot {
             .inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = snapshot;
+        guard.version = guard.version.wrapping_add(1);
+        guard.snapshot = snapshot;
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&ShellSnapshot) -> R) -> R {
+        self.with_version(|_, snapshot| f(snapshot))
+    }
+
+    pub fn with_version<R>(&self, f: impl FnOnce(u64, &ShellSnapshot) -> R) -> R {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&guard)
+        f(guard.version, &guard.snapshot)
     }
 }
 
