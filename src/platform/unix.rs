@@ -62,10 +62,13 @@ impl ExecutableChecker {
         ExecutableChecker
     }
 
-    pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
-        let meta = fs::metadata(path).ok()?;
+    pub fn is_executable(&self, path: &Path) -> bool {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
 
-        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+    pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
+        if !self.is_executable(path) {
             return None;
         }
 

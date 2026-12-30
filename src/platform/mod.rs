@@ -70,6 +70,24 @@ pub fn history_file_path() -> Option<PathBuf> {
     imp::data_dir(&env_var_os).map(|dir| dir.join("history"))
 }
 
+pub struct ExecutableMatcher(imp::ExecutableChecker);
+
+impl Default for ExecutableMatcher {
+    fn default() -> ExecutableMatcher {
+        ExecutableMatcher::new()
+    }
+}
+
+impl ExecutableMatcher {
+    pub fn new() -> ExecutableMatcher {
+        ExecutableMatcher(imp::ExecutableChecker::new())
+    }
+
+    pub fn is_executable(&self, path: &Path) -> bool {
+        self.0.is_executable(path)
+    }
+}
+
 pub fn find_executable(name: &str, path_var: Option<&str>, cwd: &Path) -> Option<PathBuf> {
     if name.is_empty() {
         return None;

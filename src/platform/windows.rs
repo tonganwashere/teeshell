@@ -72,6 +72,14 @@ impl ExecutableChecker {
         ExecutableChecker { exts }
     }
 
+    pub fn is_executable(&self, path: &Path) -> bool {
+        let Some(file_name) = path.file_name() else {
+            return false;
+        };
+
+        self.command_name(path, file_name).is_some()
+    }
+
     pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
         let name = file_name.to_str()?;
         let lower = name.to_ascii_lowercase();
