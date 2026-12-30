@@ -5,16 +5,21 @@ use std::io;
 
 use nu_ansi_term::{Color as AnsiColor, Style};
 use reedline::{
-    Color, DefaultHinter, EditCommand, Emacs, Granularity, History, KeyCode, KeyModifiers,
-    Keybindings, Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline,
-    ReedlineEvent, Signal, ValidationResult, Validator, default_emacs_keybindings,
+    Color, Completer, CompletionResult, DefaultHinter, EditCommand, Emacs, Granularity, History,
+    IdeMenu, KeyCode, KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode,
+    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal,
+    Span, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
 };
 
+use crate::completion::CandidateKind;
+use crate::completion::engine::CompletionEngine;
+use crate::completion::rank::RankedCandidate;
 use crate::editor::highlight::TeeHighlighter;
 use crate::parser;
 use crate::shell::{SharedSnapshot, ShellSnapshot};
 
 const CONTINUATION_PROMPT: &str = "... ";
+const COMPLETION_MENU_NAME: &str = "completion_menu";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadOutcome {
@@ -149,6 +154,29 @@ pub fn build_keybindings() -> Keybindings {
         KeyCode::Char('e'),
         edit(EditCommand::MoveToLineEnd { select: false }),
     );
+    kb.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Tab,
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(String::from(COMPLETION_MENU_NAME)),
+            ReedlineEvent::MenuNext,
+        ]),
+    );
+    kb.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::BackTab,
+        ReedlineEvent::MenuPrevious,
+    );
+    kb.add_binding(
+        KeyModifiers::SHIFT,
+        KeyCode::BackTab,
+        ReedlineEvent::MenuPrevious,
+    );
+    kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('c'),
+        ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuCancel, ReedlineEvent::CtrlC]),
+    );
 
     kb
 }
@@ -157,6 +185,85 @@ pub fn build_hinter() -> DefaultHinter {
     DefaultHinter::default()
         .with_style(Style::new().fg(AnsiColor::DarkGray))
         .with_min_chars(1)
+}
+
+fn build_completion_menu() -> ReedlineMenu {
+    let menu = IdeMenu::default()
+        .with_name(COMPLETION_MENU_NAME)
+        .with_marker("")
+        .with_default_border()
+        .with_max_completion_height(10)
+        .with_padding(1)
+        .with_correct_cursor_pos(true)
+        .with_text_style(Style::new())
+        .with_selected_text_style(AnsiColor::Cyan.bold().reverse())
+        .with_description_text_style(AnsiColor::DarkGray.normal())
+        .with_match_text_style(Style::new().bold().underline())
+        .with_selected_match_text_style(AnsiColor::Cyan.bold().reverse().underline());
+
+    ReedlineMenu::EngineCompleter(Box::new(menu))
+}
+
+struct TeeCompleter {
+    state: SharedSnapshot,
+    engine: CompletionEngine,
+}
+
+impl TeeCompleter {
+    fn new(state: SharedSnapshot) -> TeeCompleter {
+        TeeCompleter {
+            state,
+            engine: CompletionEngine::new(),
+        }
+    }
+}
+
+impl Completer for TeeCompleter {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
+        let output = self
+            .state
+            .with(|snap| self.engine.complete(line, pos, snap));
+
+        let Some(output) = output else {
+            return CompletionResult::fresh(Vec::<Suggestion>::new());
+        };
+
+        let span = Span::new(output.span.start, output.span.end);
+        let suggestions: Vec<Suggestion> = output
+            .items
+            .into_iter()
+            .map(|ranked| to_suggestion(ranked, span))
+            .collect();
+
+        CompletionResult::fresh(suggestions)
+    }
+}
+
+fn to_suggestion(ranked: RankedCandidate, span: Span) -> Suggestion {
+    let cand = ranked.candidate;
+    let display_override = (cand.display != cand.value).then_some(cand.display);
+    let match_indices = (!ranked.match_indices.is_empty()).then_some(ranked.match_indices);
+
+    Suggestion {
+        value: cand.value,
+        display_override,
+        description: cand.description,
+        style: candidate_style(cand.kind),
+        extra: None,
+        span,
+        append_whitespace: cand.append_space,
+        match_indices,
+    }
+}
+
+fn candidate_style(kind: CandidateKind) -> Option<Style> {
+    match kind {
+        CandidateKind::Builtin => Some(AnsiColor::Green.bold()),
+        CandidateKind::Directory => Some(AnsiColor::Blue.bold()),
+        CandidateKind::Variable => Some(AnsiColor::Magenta.normal()),
+        CandidateKind::Flag => Some(AnsiColor::Cyan.normal()),
+        CandidateKind::Command | CandidateKind::Subcommand | CandidateKind::File => None,
+    }
 }
 
 fn edit(cmd: EditCommand) -> ReedlineEvent {
@@ -176,6 +283,10 @@ impl Editor {
             .with_history(history)
             .with_highlighter(Box::new(TeeHighlighter::new(state.clone())))
             .with_hinter(Box::new(build_hinter()))
+            .with_completer(Box::new(TeeCompleter::new(state.clone())))
+            .with_menu(build_completion_menu())
+            .with_quick_completions(true)
+            .with_partial_completions(true)
             .with_validator(Box::new(TeeValidator))
             .with_edit_mode(edit_mode)
             .use_bracketed_paste(cfg!(not(target_os = "windows")));
@@ -278,7 +389,21 @@ mod tests {
         );
         assert_eq!(
             kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('c')),
-            Some(ReedlineEvent::CtrlC)
+            Some(ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::MenuCancel,
+                ReedlineEvent::CtrlC,
+            ]))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::NONE, KeyCode::Tab),
+            Some(ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::Menu(String::from(COMPLETION_MENU_NAME)),
+                ReedlineEvent::MenuNext,
+            ]))
+        );
+        assert_eq!(
+            kb.find_binding(KeyModifiers::SHIFT, KeyCode::BackTab),
+            Some(ReedlineEvent::MenuPrevious)
         );
         assert_eq!(
             kb.find_binding(
@@ -368,5 +493,24 @@ mod tests {
                 .paint(" mocha")
                 .to_string()
         );
+    }
+
+    #[test]
+    fn maps_engine_candidates_to_reedline_suggestions() {
+        let state = SharedSnapshot::new(ShellSnapshot {
+            var_names: vec![String::from("HOME")],
+            ..ShellSnapshot::default()
+        });
+        let mut completer = TeeCompleter::new(state);
+
+        let result = completer.complete("echo ${HO", 9);
+        let items = result.suggestions();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "HOME}");
+        assert_eq!(items[0].display_override.as_deref(), Some("HOME"));
+        assert_eq!(items[0].span, Span::new(7, 9));
+        assert!(!items[0].append_whitespace);
+        assert_eq!(items[0].match_indices, Some(vec![0, 1]));
+        assert_eq!(items[0].style, Some(AnsiColor::Magenta.normal()));
     }
 }

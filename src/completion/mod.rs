@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod context;
+pub mod engine;
 pub mod paths;
 pub mod rank;
 pub mod specs;
