@@ -128,7 +128,9 @@ fn select_filter(ctx: &CompletionContext) -> Option<PathFilter> {
             command,
             args_before,
         } => {
-            if matches!(command.as_str(), "set" | "export" | "unset") && args_before.is_empty() {
+            if command == "unset"
+                || (matches!(command.as_str(), "set" | "export") && args_before.is_empty())
+            {
                 return None;
             }
 

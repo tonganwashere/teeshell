@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod context;
 pub mod paths;
+pub mod specs;
+pub mod vars;
 
 use crate::shell::ShellSnapshot;
 
