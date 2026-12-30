@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod context;
 pub mod paths;
+pub mod rank;
 pub mod specs;
 pub mod vars;
 

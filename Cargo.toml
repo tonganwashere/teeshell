@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 crossterm = "0.29"
 nu-ansi-term = "0.50"
+nucleo-matcher = "0.3"
 reedline = "0.54"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
