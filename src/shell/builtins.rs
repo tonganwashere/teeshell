@@ -34,6 +34,17 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
 }
 
+pub fn builtin_description(name: &str) -> Option<&'static str> {
+    match name {
+        "cd" => Some("change working directory"),
+        "set" => Some("set a shell variable"),
+        "export" => Some("export a variable to child processes"),
+        "unset" => Some("remove a shell variable"),
+        "exit" => Some("exit the shell"),
+        _ => None,
+    }
+}
+
 pub fn run_builtin(
     name: &str,
     args: &[String],
