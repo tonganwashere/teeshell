@@ -55,6 +55,10 @@ pub fn data_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     )
 }
 
+pub fn find_executable(name: &str, paths: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    which::which_in(name, paths, cwd).ok()
+}
+
 pub struct ExecutableChecker;
 
 impl ExecutableChecker {

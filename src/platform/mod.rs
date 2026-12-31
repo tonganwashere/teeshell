@@ -94,7 +94,7 @@ pub fn find_executable(name: &str, path_var: Option<&str>, cwd: &Path) -> Option
     }
 
     let paths = path_var.filter(|p| !p.is_empty());
-    which::which_in(name, paths, cwd).ok()
+    imp::find_executable(name, paths, cwd)
 }
 
 pub fn list_path_executables(path_var: Option<&str>) -> Vec<String> {
@@ -319,11 +319,26 @@ mod tests {
         );
         assert_eq!(find_executable(&rel, None, &bin), Some(exec_file));
 
+        let rel_plain = format!(".{}readme.txt", std::path::MAIN_SEPARATOR);
+        assert_eq!(find_executable(&rel_plain, None, &bin), None);
+
         assert_eq!(
             list_path_executables(Some(&path_var)),
             vec![String::from(exec_name)]
         );
         assert_eq!(list_path_executables(None), Vec::<String>::new());
         assert_eq!(list_path_executables(Some("")), Vec::<String>::new());
+
+        #[cfg(windows)]
+        {
+            let shadowed = bin.join("dual.txt");
+            let shadowed_exec = bin.join("dual.txt.cmd");
+            fs::write(&shadowed, "not executable").expect("write shadowed");
+            fs::write(&shadowed_exec, "@echo off\r\n").expect("write shadowed exec");
+            assert_eq!(
+                find_executable("dual.txt", Some(&path_var), &dir.0),
+                Some(shadowed_exec)
+            );
+        }
     }
 }

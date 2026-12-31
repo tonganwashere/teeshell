@@ -223,4 +223,70 @@ mod tests {
         assert_eq!(out.items[0].candidate.value, "custom_item");
         assert_eq!(out.items[0].match_indices, vec![0, 2, 3]);
     }
+
+    #[test]
+    fn caps_large_directory_and_finds_fuzzy_match() {
+        let dir = TempDir::new("large_dir");
+
+        for i in 0..250 {
+            let name = format!("entry_{i:04}.txt");
+            fs::write(dir.0.join(name), "").expect("write entry");
+        }
+
+        fs::write(dir.0.join("special_target_file.txt"), "").expect("write target");
+
+        let snap = ShellSnapshot {
+            cwd: dir.0.clone(),
+            ..ShellSnapshot::default()
+        };
+        let mut engine = CompletionEngine::new();
+
+        let capped = engine.complete("cat ", 4, &snap).expect("capped");
+        assert_eq!(capped.items.len(), DEFAULT_LIMIT);
+
+        let fuzzy = engine.complete("cat stf", 7, &snap).expect("fuzzy");
+        assert_eq!(fuzzy.items[0].candidate.value, "special_target_file.txt");
+    }
+
+    #[test]
+    #[ignore]
+    fn completes_ten_thousand_entries_within_budget() {
+        let dir = TempDir::new("bench_10k");
+
+        for i in 0..10_000 {
+            let name = format!("file_{i:05}.txt");
+            fs::write(dir.0.join(name), "").expect("write entry");
+        }
+
+        let snap = ShellSnapshot {
+            cwd: dir.0.clone(),
+            ..ShellSnapshot::default()
+        };
+        let mut engine = CompletionEngine::new();
+
+        for _ in 0..5 {
+            let _ = engine.complete("cat f999", 8, &snap);
+        }
+
+        let mut samples_us = Vec::with_capacity(30);
+
+        for _ in 0..30 {
+            let start = Instant::now();
+            let out = engine.complete("cat f999", 8, &snap).expect("bench");
+            samples_us.push(start.elapsed().as_micros());
+            assert!(!out.items.is_empty());
+        }
+
+        samples_us.sort_unstable();
+        let p50 = samples_us[samples_us.len() / 2];
+        let p95 = samples_us[(samples_us.len() * 95) / 100];
+        let p99 = samples_us[(samples_us.len() * 99) / 100];
+        eprintln!(
+            "10k completion latency: p50={:.2}ms p95={:.2}ms p99={:.2}ms",
+            p50 as f64 / 1000.0,
+            p95 as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+        );
+        assert!(p95 < 50_000, "p95 exceeded 50ms budget: {p95}us");
+    }
 }

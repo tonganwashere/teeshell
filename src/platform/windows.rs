@@ -49,6 +49,13 @@ pub fn data_dir(get_env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     )
 }
 
+pub fn find_executable(name: &str, paths: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    let checker = ExecutableChecker::new();
+    which::which_in_all(name, paths, cwd)
+        .ok()?
+        .find(|path| is_valid_which_match(&checker, path))
+}
+
 pub struct ExecutableChecker {
     exts: Vec<String>,
 }
@@ -63,8 +70,7 @@ impl ExecutableChecker {
             .split(';')
             .filter_map(|ext| {
                 let trimmed = ext.trim();
-                trimmed
-                    .starts_with('.')
+                (trimmed.len() > 1 && trimmed.starts_with('.'))
                     .then(|| trimmed.to_ascii_lowercase())
             })
             .collect();
@@ -81,14 +87,7 @@ impl ExecutableChecker {
     }
 
     pub fn command_name(&self, path: &Path, file_name: &OsStr) -> Option<String> {
-        let name = file_name.to_str()?;
-        let lower = name.to_ascii_lowercase();
-        let matched = self.exts.iter().find(|ext| lower.ends_with(ext.as_str()))?;
-        let stem = name.get(..name.len().saturating_sub(matched.len()))?;
-
-        if stem.is_empty() {
-            return None;
-        }
+        let stem = self.executable_stem(file_name)?;
 
         let is_file = match fs::metadata(path) {
             Ok(meta) => meta.is_file(),
@@ -101,6 +100,23 @@ impl ExecutableChecker {
 
         Some(String::from(stem))
     }
+
+    fn executable_stem<'a>(&self, file_name: &'a OsStr) -> Option<&'a str> {
+        let name = file_name.to_str()?;
+        let lower = name.to_ascii_lowercase();
+        let matched = self.exts.iter().find(|ext| lower.ends_with(ext.as_str()))?;
+        let stem = name.get(..name.len().saturating_sub(matched.len()))?;
+        (!stem.is_empty()).then_some(stem)
+    }
+}
+
+fn is_valid_which_match(checker: &ExecutableChecker, path: &Path) -> bool {
+    if path.extension().is_none() {
+        return true;
+    }
+
+    path.file_name()
+        .is_some_and(|name| checker.executable_stem(name).is_some())
 }
 
 fn non_empty(val: Option<OsString>) -> Option<OsString> {

@@ -328,3 +328,63 @@ fn accepts_history_ghost_text_with_right_and_keeps_end_as_move() {
         "expected muted dark-gray ANSI escape for ghost text"
     );
 }
+
+#[test]
+fn completes_paths_variables_cycles_menu_and_cancels_with_ctrl_c() {
+    let dir = TempDir::new("completion_pty");
+    fs::create_dir_all(dir.0.join("alpha_one")).expect("mkdir alpha_one");
+    fs::create_dir_all(dir.0.join("alpha_two")).expect("mkdir alpha_two");
+    fs::write(dir.0.join("my file.txt"), "hi").expect("write space file");
+
+    let mut pty = PtySession::spawn(&dir.0, &dir.0.join("cfg"), &dir.0.join("data"));
+    let pos = pty.wait_for("teesh> ", 0);
+
+    pty.send(b"printf 'F:%s\\n' my\t\r");
+    let pos = pty.wait_for("F:my file.txt", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"cd al\t");
+    let pos = pty.wait_for("pha_two/", pos);
+    pty.send(b"\t");
+    let pos = pty.wait_for("\x1b[1;7;36mpha_two/", pos);
+    pty.send(b"\x1b[Z");
+    let pos = pty.wait_for("\x1b[1;7;36mpha_one/", pos);
+    pty.send(b"\t");
+    let pos = pty.wait_for("\x1b[1;7;36mpha_two/", pos);
+    pty.send(b"\r");
+    let pos = pty.wait_for("alpha_two/", pos);
+    pty.send(b"\r");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'PWD:%s\\n' $PWD\r");
+    let pos = pty.wait_for("alpha_two", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"cd ..\r");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'K:%s\\n' al\t");
+    let pos = pty.wait_for("pha_two/", pos);
+    pty.send(b"\x03X\r");
+    let pos = pty.wait_for("K:alX", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"set MY_CUSTOM_TOKEN ok_val\r");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"printf 'V:%s\\n' ${MCT\t\r");
+    let pos = pty.wait_for("V:ok_val", pos);
+    let _ = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"\x04");
+    let (code, out) = pty.finish();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\x1b[1;32m"),
+        "expected bold green ANSI escape for builtins"
+    );
+    assert!(
+        out.contains("\x1b[32m"),
+        "expected green ANSI escape for valid external commands"
+    );
+}
