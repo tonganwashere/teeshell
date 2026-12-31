@@ -62,7 +62,7 @@ impl CompletionProvider for VarProvider {
     }
 }
 
-fn is_var_name_arg(command: &str, args_before: &[String]) -> bool {
+pub(crate) fn is_var_name_arg(command: &str, args_before: &[String]) -> bool {
     command == "unset" || (matches!(command, "set" | "export") && args_before.is_empty())
 }
 

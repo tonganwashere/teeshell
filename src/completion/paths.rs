@@ -2,6 +2,7 @@ use std::fs::{self, DirEntry};
 use std::path::{Path, PathBuf, is_separator};
 
 use crate::completion::commands::has_path_separator;
+use crate::completion::vars::is_var_name_arg;
 use crate::completion::{
     Candidate, CandidateKind, CompletionContext, CompletionEnv, CompletionKind, CompletionProvider,
     QuoteState,
@@ -128,9 +129,7 @@ fn select_filter(ctx: &CompletionContext) -> Option<PathFilter> {
             command,
             args_before,
         } => {
-            if command == "unset"
-                || (matches!(command.as_str(), "set" | "export") && args_before.is_empty())
-            {
+            if is_var_name_arg(command, args_before) {
                 return None;
             }
 
@@ -172,11 +171,12 @@ fn split_path_prefix<'a>(
         (cwd.to_path_buf(), String::new())
     } else if quote == QuoteState::None
         && let Some(rest) = display_prefix
-            .strip_prefix("~/")
-            .or_else(|| display_prefix.strip_prefix(r"~\"))
+            .strip_prefix('~')
+            .and_then(|after| after.strip_prefix(is_separator))
     {
         let home = home?;
         let base = home.trim_end_matches(is_separator);
+        let rest = rest.trim_start_matches(is_separator);
         let search_dir = if rest.is_empty() {
             PathBuf::from(home)
         } else {
@@ -211,7 +211,7 @@ fn entry_is_dir(entry: &DirEntry) -> bool {
     false
 }
 
-pub(crate) fn escape_for_quote(text: &str, quote: QuoteState) -> String {
+fn escape_for_quote(text: &str, quote: QuoteState) -> String {
     let mut out = String::with_capacity(text.len());
 
     match quote {
@@ -390,6 +390,22 @@ mod tests {
             tilde_sub[0].value,
             escape_for_quote(&format!("{}/docs/", home.display()), QuoteState::None)
         );
+
+        let tilde_double = run("cd ~//", &work, Some(&home));
+        assert_eq!(tilde_double.len(), 1);
+        assert_eq!(tilde_double[0].display, "~//docs/");
+        assert_eq!(
+            tilde_double[0].value,
+            escape_for_quote(&format!("{}/docs/", home.display()), QuoteState::None)
+        );
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(work.join(r"~\").join("lit")).expect("mkdir literal tilde");
+            let literal = run(r"cd ~\\/", &work, Some(&home));
+            assert_eq!(literal.len(), 1);
+            assert_eq!(literal[0].display, r"~\/lit/");
+        }
 
         assert!(run("git --am", &work, Some(&home)).is_empty());
         assert!(run("set PA", &work, Some(&home)).is_empty());
