@@ -248,6 +248,7 @@ fn format_parse_error(line: &str, err: &ParseError) -> String {
         ParseErrorKind::UnexpectedToken => "unexpected token",
         ParseErrorKind::UnexpectedEnd => "unexpected end of input",
         ParseErrorKind::MissingRedirectTarget => "missing redirection target",
+        ParseErrorKind::NestingTooDeep => "block nesting too deep",
         ParseErrorKind::Lex(LexErrorKind::TrailingBackslash) => "trailing backslash",
         ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote) => "unterminated single quote",
         ParseErrorKind::Lex(LexErrorKind::UnterminatedDoubleQuote) => "unterminated double quote",
