@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use nucleo_matcher::chars::graphemes;
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
@@ -79,7 +80,7 @@ impl Ranker {
         let mut scored: Vec<(u8, u16, Candidate)> = Vec::new();
 
         for candidate in unique {
-            let haystack = Utf32Str::new(&candidate.display, &mut self.utf32_buf);
+            let haystack = utf32_graphemes(&candidate.display, &mut self.utf32_buf);
 
             if let Some(score) = atom.score(haystack, &mut self.matcher) {
                 let tier = prefix_tier(&candidate.display, query, ignore_case);
@@ -94,7 +95,7 @@ impl Ranker {
 
         for (_, _, candidate) in scored {
             self.idx_buf.clear();
-            let haystack = Utf32Str::new(&candidate.display, &mut self.utf32_buf);
+            let haystack = utf32_graphemes(&candidate.display, &mut self.utf32_buf);
             let _ = atom.indices(haystack, &mut self.matcher, &mut self.idx_buf);
             let match_indices = self.idx_buf.iter().map(|&idx| idx as usize).collect();
 
@@ -179,6 +180,16 @@ fn prefix_tier(display: &str, query: &str, ignore_case: bool) -> u8 {
     }
 }
 
+fn utf32_graphemes<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
+    if text.is_ascii() {
+        return Utf32Str::Ascii(text.as_bytes());
+    }
+
+    buf.clear();
+    buf.extend(graphemes(text));
+    Utf32Str::Unicode(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +258,30 @@ mod tests {
         );
         assert_eq!(unicode.len(), 1);
         assert_eq!(unicode[0].match_indices, vec![0, 1, 2, 3]);
+
+        let decomposed = ranker.rank(
+            "cafe.t",
+            vec![cand("cafe\u{0301}.txt", CandidateKind::File, 50)],
+            DEFAULT_LIMIT,
+        );
+        assert_eq!(decomposed.len(), 1);
+        assert_eq!(decomposed[0].match_indices, vec![0, 1, 2, 3, 4, 5]);
+
+        let decomposed_exact = ranker.rank(
+            "cafe\u{0301}.t",
+            vec![cand("cafe\u{0301}.txt", CandidateKind::File, 50)],
+            DEFAULT_LIMIT,
+        );
+        assert_eq!(decomposed_exact.len(), 1);
+        assert_eq!(decomposed_exact[0].match_indices, vec![0, 1, 2, 3, 4, 5]);
+
+        let emoji = ranker.rank(
+            "ok",
+            vec![cand("👍🏽_ok.txt", CandidateKind::File, 50)],
+            DEFAULT_LIMIT,
+        );
+        assert_eq!(emoji.len(), 1);
+        assert_eq!(emoji[0].match_indices, vec![2, 3]);
 
         let dupes = vec![
             cand("status", CandidateKind::File, 50),

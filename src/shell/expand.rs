@@ -139,13 +139,21 @@ fn multiply(prefixes: &[String], items: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::ast::Statement;
     use crate::parser::parse;
+
+    fn first_words(program: &Program) -> &[Word] {
+        match &program.statements[0] {
+            Statement::Chain(chain) => &chain.first.commands[0].words,
+            other => panic!("expected chain statement, got {other:?}"),
+        }
+    }
 
     fn expand_all(input: &str, vars: &Vars) -> Vec<String> {
         let program = parse(input).expect("should parse");
         let mut out = Vec::new();
 
-        for word in &program.chains[0].first.commands[0].words {
+        for word in first_words(&program) {
             let expanded = expand_word(word, vars).expect("should expand");
             out.extend(expanded);
         }
@@ -157,7 +165,7 @@ mod tests {
         let program = parse(input).expect("should parse");
         let mut out = Vec::new();
 
-        for word in &program.chains[0].first.commands[0].words {
+        for word in first_words(&program) {
             let expanded = expand_word_with(word, vars, &mut |_| Ok(String::from(output)))
                 .expect("should expand");
             out.extend(expanded);
@@ -260,7 +268,7 @@ mod tests {
     fn errors_on_command_substitution_without_runner() {
         let vars = Vars::new();
         let program = parse("echo $(pwd)").expect("should parse");
-        let word = &program.chains[0].first.commands[0].words[1];
+        let word = &first_words(&program)[1];
 
         assert!(matches!(
             expand_word(word, &vars),

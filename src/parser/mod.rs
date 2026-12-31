@@ -1,7 +1,9 @@
 pub mod ast;
 pub mod lexer;
 
-use ast::{Chain, ChainOp, ChainStep, Command, Pipeline, Program, Redirect, Word, WordPart};
+use ast::{
+    Chain, ChainOp, ChainStep, Command, Pipeline, Program, Redirect, Statement, Word, WordPart,
+};
 use lexer::{LexErrorKind, RedirectKind, Token, TokenKind, lex};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +58,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
 
 fn parse_program(tokens: &[Token], start: usize) -> Result<(Program, usize), ParseError> {
     let mut pos = skip_newlines(tokens, start);
-    let mut chains = Vec::new();
+    let mut statements = Vec::new();
 
     while let Some(token) = tokens.get(pos) {
         if token.kind == TokenKind::SubstEnd {
@@ -64,7 +66,7 @@ fn parse_program(tokens: &[Token], start: usize) -> Result<(Program, usize), Par
         }
 
         let (chain, next_pos) = parse_chain(tokens, pos)?;
-        chains.push(chain);
+        statements.push(Statement::Chain(chain));
         pos = skip_ignored(tokens, next_pos);
 
         match tokens.get(pos) {
@@ -75,7 +77,7 @@ fn parse_program(tokens: &[Token], start: usize) -> Result<(Program, usize), Par
         }
     }
 
-    Ok((Program { chains }, pos))
+    Ok((Program { statements }, pos))
 }
 
 fn parse_chain(tokens: &[Token], start: usize) -> Result<(Chain, usize), ParseError> {
@@ -318,23 +320,39 @@ mod tests {
         }
     }
 
+    fn first_chain(program: &Program) -> &Chain {
+        match &program.statements[0] {
+            Statement::Chain(chain) => chain,
+            other => panic!("expected chain statement, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_empty_and_comment_only() {
-        assert_eq!(parse(""), Ok(Program { chains: Vec::new() }));
+        assert_eq!(
+            parse(""),
+            Ok(Program {
+                statements: Vec::new()
+            })
+        );
         assert_eq!(
             parse("  # just a comment"),
-            Ok(Program { chains: Vec::new() })
+            Ok(Program {
+                statements: Vec::new()
+            })
         );
         assert_eq!(
             parse("\n  # only comments\n\n"),
-            Ok(Program { chains: Vec::new() })
+            Ok(Program {
+                statements: Vec::new()
+            })
         );
     }
 
     #[test]
     fn parses_simple_command_and_glued_words() {
         let program = parse("echo --name='Hor Tongan' ${file}_2 ''").expect("should parse");
-        let words = &program.chains[0].first.commands[0].words;
+        let words = &first_chain(&program).first.commands[0].words;
 
         assert_eq!(
             words,
@@ -355,7 +373,7 @@ mod tests {
     fn parses_double_quoted_words() {
         let program =
             parse(r#"echo "Hello, $name!" "" --name="Hor Tongan""#).expect("should parse");
-        let words = &program.chains[0].first.commands[0].words;
+        let words = &first_chain(&program).first.commands[0].words;
 
         assert_eq!(
             words,
@@ -384,7 +402,7 @@ mod tests {
     #[test]
     fn parses_command_redirections() {
         let program = parse("< in.txt sort >out.txt 2>&1").expect("should parse");
-        let cmd = &program.chains[0].first.commands[0];
+        let cmd = &first_chain(&program).first.commands[0];
 
         assert_eq!(cmd.words, vec![word("sort")]);
         assert_eq!(
@@ -409,7 +427,7 @@ mod tests {
     #[test]
     fn parses_pipeline_and_multiline_operators() {
         let program = parse("ls -la | sort > out.txt | head").expect("should parse");
-        let cmds = &program.chains[0].first.commands;
+        let cmds = &first_chain(&program).first.commands;
         assert_eq!(cmds.len(), 3);
         assert_eq!(cmds[0].words, vec![word("ls"), word("-la")]);
         assert_eq!(cmds[1].redirects.len(), 1);
@@ -417,7 +435,7 @@ mod tests {
 
         let multiline = parse("ls |\n# pipe note\nsort &&\necho ok ||\necho fail")
             .expect("multiline operators should parse");
-        let chain = &multiline.chains[0];
+        let chain = first_chain(&multiline);
         assert_eq!(chain.first.commands.len(), 2);
         assert_eq!(chain.rest.len(), 2);
         assert_eq!(chain.rest[0].op, ChainOp::And);
@@ -427,9 +445,9 @@ mod tests {
     #[test]
     fn parses_chain_and_multiple_statements() {
         let program = parse("a | b && c || d | e; f\n\n# hi\ng;").expect("should parse");
-        assert_eq!(program.chains.len(), 3);
+        assert_eq!(program.statements.len(), 3);
 
-        let chain = &program.chains[0];
+        let chain = first_chain(&program);
         assert_eq!(chain.first.commands.len(), 2);
         assert_eq!(chain.rest.len(), 2);
         assert_eq!(chain.rest[0].op, ChainOp::And);
@@ -441,7 +459,7 @@ mod tests {
     #[test]
     fn parses_command_substitution() {
         let program = parse("echo dir=$(ls | sort) $()").expect("should parse");
-        let words = &program.chains[0].first.commands[0].words;
+        let words = &first_chain(&program).first.commands[0].words;
 
         assert_eq!(words.len(), 3);
         assert_eq!(words[1].parts[0], lit("dir="));
@@ -451,12 +469,14 @@ mod tests {
         );
         assert_eq!(
             words[2].parts,
-            vec![WordPart::CommandSubst(Program { chains: Vec::new() })]
+            vec![WordPart::CommandSubst(Program {
+                statements: Vec::new()
+            })]
         );
 
         let quoted = parse(r#"echo "in $(echo "hi")""#).expect("should parse");
         assert_eq!(
-            quoted.chains[0].first.commands[0].words[1].parts,
+            first_chain(&quoted).first.commands[0].words[1].parts,
             vec![WordPart::DoubleQuoted(vec![
                 lit("in "),
                 WordPart::CommandSubst(parse(r#"echo "hi""#).expect("inner")),
@@ -475,11 +495,11 @@ mod tests {
             ("echo a; # trailing comment\n", 1, 1),
         ];
 
-        for (input, expected_chains, first_stages) in cases {
+        for (input, expected_stmts, first_stages) in cases {
             let program = parse(input).expect("valid input should parse");
-            assert_eq!(program.chains.len(), expected_chains, "input: {input:?}");
+            assert_eq!(program.statements.len(), expected_stmts, "input: {input:?}");
             assert_eq!(
-                program.chains[0].first.commands.len(),
+                first_chain(&program).first.commands.len(),
                 first_stages,
                 "input: {input:?}"
             );

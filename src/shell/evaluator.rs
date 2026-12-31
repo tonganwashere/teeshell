@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
 use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
-use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Word};
+use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Statement, Word};
 use crate::platform;
 use crate::shell::ShellSnapshot;
 use crate::shell::builtins::{is_builtin, run_builtin};
@@ -111,8 +111,20 @@ impl Shell {
     }
 
     fn run_program(&mut self, program: &Program, ctx: &mut EvalContext) {
-        for chain in &program.chains {
-            self.eval_chain(chain, ctx);
+        for stmt in &program.statements {
+            match stmt {
+                Statement::Chain(chain) => self.eval_chain(chain, ctx),
+                Statement::If(_)
+                | Statement::For(_)
+                | Statement::While(_)
+                | Statement::Function(_) => {
+                    self.record_error(
+                        &mut ctx.outcome,
+                        1,
+                        "teesh: block statements are not implemented yet\n",
+                    );
+                }
+            }
 
             if ctx.outcome.should_exit.is_some() {
                 break;
