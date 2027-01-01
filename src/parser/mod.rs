@@ -239,7 +239,7 @@ fn parse_function(
     check_block_depth(depth, fn_pos)?;
 
     let name_pos = skip_ignored(tokens, start + 1);
-    let Some(name) = keyword_at(tokens, name_pos).filter(|name| is_valid_func_name(name)) else {
+    let Some(name) = keyword_at(tokens, name_pos).filter(|name| is_valid_command_name(name)) else {
         return Err(unexpected_at(tokens, name_pos));
     };
 
@@ -360,8 +360,47 @@ fn is_valid_var_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn is_valid_func_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('-') && !is_keyword(name) && !name.contains(['/', '\\'])
+pub(crate) fn is_valid_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !is_keyword(name)
+        && !name.contains(['/', '\\', '='])
+        && !name.chars().any(char::is_whitespace)
+}
+
+pub fn format_error(input: &str, err: &ParseError) -> String {
+    let prefix = input.get(..err.pos).unwrap_or(input);
+    let line_num = prefix.matches('\n').count() + 1;
+    let last_line = match prefix.rfind('\n') {
+        Some(idx) => &prefix[idx + 1..],
+        None => prefix,
+    };
+    let col = last_line.chars().count() + 1;
+
+    let location = if line_num == 1 {
+        format!("column {col}")
+    } else {
+        format!("line {line_num}, column {col}")
+    };
+
+    let detail = match &err.kind {
+        ParseErrorKind::UnexpectedToken => "unexpected token",
+        ParseErrorKind::UnexpectedEnd => "unexpected end of input",
+        ParseErrorKind::MissingRedirectTarget => "missing redirection target",
+        ParseErrorKind::NestingTooDeep => "block nesting too deep",
+        ParseErrorKind::Lex(LexErrorKind::TrailingBackslash) => "trailing backslash",
+        ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote) => "unterminated single quote",
+        ParseErrorKind::Lex(LexErrorKind::UnterminatedDoubleQuote) => "unterminated double quote",
+        ParseErrorKind::Lex(LexErrorKind::UnterminatedVariable) => "unterminated variable",
+        ParseErrorKind::Lex(LexErrorKind::InvalidVariable) => "invalid variable name",
+        ParseErrorKind::Lex(LexErrorKind::UnterminatedSubst) => "unterminated command substitution",
+        ParseErrorKind::Lex(LexErrorKind::NestingTooDeep) => {
+            "command substitution nested too deeply"
+        }
+        ParseErrorKind::Lex(LexErrorKind::InvalidRedirect) => "invalid redirection",
+    };
+
+    format!("syntax error at {location}: {detail}")
 }
 
 fn is_word_part_token(kind: &TokenKind) -> bool {

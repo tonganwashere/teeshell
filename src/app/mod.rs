@@ -7,8 +7,7 @@ use reedline::History;
 use crate::config::{self, Config};
 use crate::editor::{Editor, ReadOutcome};
 use crate::history::{DEFAULT_CAPACITY, FilteredHistory};
-use crate::parser::lexer::LexErrorKind;
-use crate::parser::{ParseError, ParseErrorKind, parse};
+use crate::parser::{ParseError, format_error, parse};
 use crate::platform;
 use crate::shell::evaluator::Shell;
 
@@ -230,38 +229,7 @@ fn run_line(shell: &mut Shell, line: &str) -> Option<i32> {
 }
 
 fn format_parse_error(line: &str, err: &ParseError) -> String {
-    let prefix = line.get(..err.pos).unwrap_or(line);
-    let line_num = prefix.matches('\n').count() + 1;
-    let last_line = match prefix.rfind('\n') {
-        Some(idx) => &prefix[idx + 1..],
-        None => prefix,
-    };
-    let col = last_line.chars().count() + 1;
-
-    let location = if line_num == 1 {
-        format!("column {col}")
-    } else {
-        format!("line {line_num}, column {col}")
-    };
-
-    let detail = match &err.kind {
-        ParseErrorKind::UnexpectedToken => "unexpected token",
-        ParseErrorKind::UnexpectedEnd => "unexpected end of input",
-        ParseErrorKind::MissingRedirectTarget => "missing redirection target",
-        ParseErrorKind::NestingTooDeep => "block nesting too deep",
-        ParseErrorKind::Lex(LexErrorKind::TrailingBackslash) => "trailing backslash",
-        ParseErrorKind::Lex(LexErrorKind::UnterminatedSingleQuote) => "unterminated single quote",
-        ParseErrorKind::Lex(LexErrorKind::UnterminatedDoubleQuote) => "unterminated double quote",
-        ParseErrorKind::Lex(LexErrorKind::UnterminatedVariable) => "unterminated variable",
-        ParseErrorKind::Lex(LexErrorKind::InvalidVariable) => "invalid variable name",
-        ParseErrorKind::Lex(LexErrorKind::UnterminatedSubst) => "unterminated command substitution",
-        ParseErrorKind::Lex(LexErrorKind::NestingTooDeep) => {
-            "command substitution nested too deeply"
-        }
-        ParseErrorKind::Lex(LexErrorKind::InvalidRedirect) => "invalid redirection",
-    };
-
-    format!("teesh: syntax error at {location}: {detail}")
+    format!("teesh: {}", format_error(line, err))
 }
 
 #[cfg(test)]

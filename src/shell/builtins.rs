@@ -35,7 +35,7 @@ impl BuiltinResult {
 
 pub const BUILTIN_NAMES: &[&str] = &[
     "cd", "set", "export", "unset", "exit", "test", "true", "false", "break", "continue", "return",
-    "not",
+    "not", "source", "alias", "unalias",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -56,6 +56,9 @@ pub fn builtin_description(name: &str) -> Option<&'static str> {
         "continue" => Some("skip to the next loop iteration"),
         "return" => Some("return from the current function"),
         "not" => Some("invert a command's exit status"),
+        "source" => Some("execute a script in the current shell"),
+        "alias" => Some("define or list command aliases"),
+        "unalias" => Some("remove command aliases"),
         _ => None,
     }
 }

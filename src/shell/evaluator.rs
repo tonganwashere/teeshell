@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
@@ -6,8 +7,9 @@ use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
 use crate::parser::ast::{
     Chain, ChainOp, Command, ForStmt, IfStmt, Pipeline, Program, Redirect, Statement, WhileStmt,
-    Word,
+    Word, WordPart,
 };
+use crate::parser::{format_error, is_valid_command_name, parse};
 use crate::platform;
 use crate::shell::ShellSnapshot;
 use crate::shell::builtins::{is_builtin, parse_status_arg, run_builtin};
@@ -15,6 +17,7 @@ use crate::shell::expand::{ExpandError, expand_word_with};
 use crate::shell::variables::{Value, VarError, VarScope, Vars};
 
 const MAX_CALL_DEPTH: usize = 64;
+const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct EvalOutcome {
@@ -37,6 +40,7 @@ struct EvalContext {
     flow: Flow,
     loop_depth: usize,
     fn_depth: usize,
+    source_depth: usize,
 }
 
 impl EvalContext {
@@ -50,11 +54,18 @@ struct CaptureResult {
     stderr: String,
 }
 
+#[derive(Clone)]
+struct AliasDef {
+    raw: String,
+    command: Command,
+}
+
 pub struct Shell {
     vars: Vars,
     cwd: PathBuf,
     io_mode: IoMode,
     functions: HashMap<String, Program>,
+    aliases: HashMap<String, AliasDef>,
 }
 
 impl Default for Shell {
@@ -74,6 +85,7 @@ impl Shell {
             cwd,
             io_mode: IoMode::Inherit,
             functions: HashMap::new(),
+            aliases: HashMap::new(),
         }
     }
 
@@ -83,6 +95,7 @@ impl Shell {
             cwd,
             io_mode,
             functions: HashMap::new(),
+            aliases: HashMap::new(),
         }
     }
 
@@ -118,6 +131,7 @@ impl Shell {
             flow: Flow::Normal,
             loop_depth: 0,
             fn_depth: 0,
+            source_depth: 0,
         };
 
         self.run_program(program, &mut ctx);
@@ -130,6 +144,7 @@ impl Shell {
             cwd: self.cwd.clone(),
             io_mode: self.io_mode,
             functions: self.functions.clone(),
+            aliases: self.aliases.clone(),
         };
         let mut ctx = EvalContext {
             outcome: EvalOutcome {
@@ -141,6 +156,7 @@ impl Shell {
             flow: Flow::Normal,
             loop_depth: 0,
             fn_depth: 0,
+            source_depth: 0,
         };
 
         sub.run_program(program, &mut ctx);
@@ -328,7 +344,8 @@ impl Shell {
         let mut invert = false;
 
         for (idx, cmd) in pipeline.commands.iter().enumerate() {
-            let (words, redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
+            let (raw_words, raw_redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr)
+            {
                 Ok(pair) => pair,
                 Err(msg) => {
                     self.record_error(&mut ctx.outcome, 1, &msg);
@@ -336,15 +353,24 @@ impl Shell {
                 }
             };
 
-            let slice = if idx == 0 {
-                let (neg, rest) = strip_leading_not(&words);
-                invert = neg;
-                rest
-            } else {
-                words.as_slice()
+            let (neg, words, redirects) = match self.resolve_aliases(
+                raw_words,
+                raw_redirects,
+                idx == 0,
+                &mut ctx.outcome.stderr,
+            ) {
+                Ok(resolved) => resolved,
+                Err(msg) => {
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                    return;
+                }
             };
 
-            let Some((program, args)) = slice.split_first() else {
+            if idx == 0 {
+                invert = neg;
+            }
+
+            let Some((program, args)) = words.split_first() else {
                 let msg = if idx == 0 && invert {
                     "not: missing command\n"
                 } else {
@@ -370,7 +396,7 @@ impl Shell {
     }
 
     fn eval_single_command(&mut self, cmd: &Command, ctx: &mut EvalContext) {
-        let (words, redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
+        let (raw_words, raw_redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
             Ok(pair) => pair,
             Err(msg) => {
                 self.record_error(&mut ctx.outcome, 1, &msg);
@@ -378,9 +404,16 @@ impl Shell {
             }
         };
 
-        let (invert, slice) = strip_leading_not(&words);
+        let (invert, words, redirects) =
+            match self.resolve_aliases(raw_words, raw_redirects, true, &mut ctx.outcome.stderr) {
+                Ok(resolved) => resolved,
+                Err(msg) => {
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                    return;
+                }
+            };
 
-        let Some((program, args)) = slice.split_first() else {
+        let Some((program, args)) = words.split_first() else {
             if invert {
                 self.record_error(&mut ctx.outcome, 1, "not: missing command\n");
             } else {
@@ -402,6 +435,9 @@ impl Shell {
                 "break" => self.eval_loop_control("break", args, Flow::Break, ctx),
                 "continue" => self.eval_loop_control("continue", args, Flow::Continue, ctx),
                 "return" => self.eval_return(args, ctx),
+                "source" => self.eval_source(args, ctx),
+                "alias" => self.eval_alias(args, ctx),
+                "unalias" => self.eval_unalias(args, ctx),
                 _ => {
                     if let Some(res) = run_builtin(program, args, &mut self.vars, &mut self.cwd) {
                         ctx.outcome.stderr.push_str(&res.stderr);
@@ -458,7 +494,7 @@ impl Shell {
     }
 
     fn eval_return(&mut self, args: &[String], ctx: &mut EvalContext) {
-        if ctx.fn_depth == 0 {
+        if ctx.fn_depth == 0 && ctx.source_depth == 0 {
             self.record_error(&mut ctx.outcome, 1, "return: not inside a function\n");
             return;
         }
@@ -473,6 +509,257 @@ impl Shell {
 
         ctx.flow = Flow::Return;
         self.record_status(&mut ctx.outcome, code);
+    }
+
+    fn eval_source(&mut self, args: &[String], ctx: &mut EvalContext) {
+        let raw = match args {
+            [] => {
+                self.record_error(&mut ctx.outcome, 1, "source: missing file path\n");
+                return;
+            }
+            [path] => path,
+            _ => {
+                self.record_error(&mut ctx.outcome, 1, "source: too many arguments\n");
+                return;
+            }
+        };
+
+        if raw.is_empty() {
+            self.record_error(&mut ctx.outcome, 1, "source: empty file path\n");
+            return;
+        }
+
+        if ctx.source_depth >= MAX_CALL_DEPTH {
+            self.record_error(
+                &mut ctx.outcome,
+                1,
+                "source: maximum source depth exceeded\n",
+            );
+            return;
+        }
+
+        let path = self.cwd.join(raw);
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let msg = format!("source: {raw}: {err}\n");
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                return;
+            }
+        };
+
+        if meta.is_dir() {
+            let msg = format!("source: {raw}: is a directory\n");
+            self.record_error(&mut ctx.outcome, 1, &msg);
+            return;
+        }
+
+        if meta.len() > MAX_SCRIPT_BYTES {
+            let msg = format!("source: {raw}: file too large\n");
+            self.record_error(&mut ctx.outcome, 1, &msg);
+            return;
+        }
+
+        let content = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                let msg = format!("source: {raw}: {err}\n");
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                return;
+            }
+        };
+
+        let program = match parse(&content) {
+            Ok(program) => program,
+            Err(err) => {
+                let msg = format!("source: {raw}: {}\n", format_error(&content, &err));
+                self.record_error(&mut ctx.outcome, 2, &msg);
+                return;
+            }
+        };
+
+        if program.statements.is_empty() {
+            self.record_status(&mut ctx.outcome, 0);
+            return;
+        }
+
+        let saved_loop_depth = ctx.loop_depth;
+        ctx.loop_depth = 0;
+        ctx.source_depth += 1;
+
+        self.run_program(&program, ctx);
+
+        if ctx.flow == Flow::Return {
+            ctx.flow = Flow::Normal;
+        }
+
+        ctx.source_depth -= 1;
+        ctx.loop_depth = saved_loop_depth;
+    }
+
+    fn eval_alias(&mut self, args: &[String], ctx: &mut EvalContext) {
+        match args {
+            [] => {
+                let mut entries: Vec<(&str, &str)> = self
+                    .aliases
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.raw.as_str()))
+                    .collect();
+                entries.sort_by_key(|(k, _)| *k);
+
+                let mut out = String::new();
+
+                for (name, raw) in entries {
+                    out.push_str(&format!("alias {name}={}\n", shell_quote(raw)));
+                }
+
+                self.write_stdout(ctx, &out);
+                self.record_status(&mut ctx.outcome, 0);
+            }
+            [arg] => {
+                if let Some((name, value)) = arg.split_once('=') {
+                    self.define_alias_text(name, value, ctx);
+                } else if arg.starts_with('-') {
+                    let msg = format!("alias: unknown option: {arg}\n");
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                } else if let Some(alias) = self.aliases.get(arg) {
+                    let line = format!("alias {arg}={}\n", shell_quote(&alias.raw));
+                    self.write_stdout(ctx, &line);
+                    self.record_status(&mut ctx.outcome, 0);
+                } else {
+                    let msg = format!("alias: not found: {arg}\n");
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                }
+            }
+            [name, value] => self.define_alias_text(name, value, ctx),
+            [name, rest @ ..] => {
+                if let Err(msg) = validate_alias_name(name) {
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                    return;
+                }
+
+                let command = Command {
+                    words: rest
+                        .iter()
+                        .map(|word| Word {
+                            parts: vec![WordPart::Literal(word.clone())],
+                        })
+                        .collect(),
+                    redirects: Vec::new(),
+                };
+                let raw = rest
+                    .iter()
+                    .map(|word| {
+                        if word.is_empty() || word.chars().any(char::is_whitespace) {
+                            shell_quote(word)
+                        } else {
+                            word.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                self.aliases.insert(name.clone(), AliasDef { raw, command });
+                self.record_status(&mut ctx.outcome, 0);
+            }
+        }
+    }
+
+    fn define_alias_text(&mut self, name: &str, value: &str, ctx: &mut EvalContext) {
+        if let Err(msg) = validate_alias_name(name) {
+            self.record_error(&mut ctx.outcome, 1, &msg);
+            return;
+        }
+
+        let command = match parse_alias_command(value) {
+            Ok(cmd) => cmd,
+            Err(reason) => {
+                let msg = format!("alias: {reason}\n");
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                return;
+            }
+        };
+
+        self.aliases.insert(
+            String::from(name),
+            AliasDef {
+                raw: String::from(value),
+                command,
+            },
+        );
+        self.record_status(&mut ctx.outcome, 0);
+    }
+
+    fn eval_unalias(&mut self, args: &[String], ctx: &mut EvalContext) {
+        if args.is_empty() {
+            self.record_error(&mut ctx.outcome, 1, "unalias: missing alias name\n");
+            return;
+        }
+
+        let mut status = 0;
+
+        for name in args {
+            if self.aliases.remove(name).is_none() {
+                ctx.outcome
+                    .stderr
+                    .push_str(&format!("unalias: not found: {name}\n"));
+                status = 1;
+            }
+        }
+
+        self.record_status(&mut ctx.outcome, status);
+    }
+
+    fn resolve_aliases(
+        &self,
+        mut words: Vec<String>,
+        mut redirects: Vec<ResolvedRedirect>,
+        allow_not: bool,
+        stderr: &mut String,
+    ) -> Result<(bool, Vec<String>, Vec<ResolvedRedirect>), String> {
+        let mut invert = false;
+        let mut seen = HashSet::new();
+
+        loop {
+            if allow_not {
+                let (neg, count) = count_leading_not(&words);
+
+                if count > 0 {
+                    invert ^= neg;
+                    words.drain(..count);
+                }
+            }
+
+            let Some(name) = words.first() else {
+                break;
+            };
+
+            if seen.contains(name.as_str()) {
+                break;
+            }
+
+            let Some(alias) = self.aliases.get(name.as_str()) else {
+                break;
+            };
+
+            seen.insert(name.clone());
+            let (mut expanded_words, mut expanded_redirects) =
+                self.expand_command(&alias.command, stderr)?;
+            expanded_words.extend(words.drain(1..));
+            expanded_redirects.extend(redirects);
+            words = expanded_words;
+            redirects = expanded_redirects;
+        }
+
+        Ok((invert, words, redirects))
+    }
+
+    fn write_stdout(&self, ctx: &mut EvalContext, text: &str) {
+        if let Some(buf) = &mut ctx.stdout {
+            buf.push_str(text);
+        } else if self.io_mode == IoMode::Inherit {
+            print!("{text}");
+        }
     }
 
     fn eval_function(&mut self, body: &Program, args: &[String], ctx: &mut EvalContext) {
@@ -619,19 +906,81 @@ impl Shell {
     }
 }
 
-fn strip_leading_not(mut words: &[String]) -> (bool, &[String]) {
+fn count_leading_not(words: &[String]) -> (bool, usize) {
     let mut invert = false;
+    let mut count = 0;
 
-    while let Some((first, rest)) = words.split_first() {
-        if first != "not" {
+    for word in words {
+        if word != "not" {
             break;
         }
 
         invert = !invert;
-        words = rest;
+        count += 1;
     }
 
-    (invert, words)
+    (invert, count)
+}
+
+fn validate_alias_name(name: &str) -> Result<(), String> {
+    if !is_valid_command_name(name) {
+        return Err(format!("alias: invalid alias name: '{name}'\n"));
+    }
+
+    if is_builtin(name) {
+        return Err(format!("alias: cannot redefine builtin '{name}'\n"));
+    }
+
+    Ok(())
+}
+
+fn parse_alias_command(value: &str) -> Result<Command, String> {
+    let program = parse(value).map_err(|err| format_error(value, &err))?;
+    let mut stmts = program.statements.into_iter();
+
+    let Some(stmt) = stmts.next() else {
+        return Err(String::from("empty command"));
+    };
+
+    if stmts.next().is_some() {
+        return Err(String::from(
+            "value must be a single command (use a function for complex logic)",
+        ));
+    }
+
+    let Statement::Chain(chain) = stmt else {
+        return Err(String::from(
+            "value must be a single command (use a function for complex logic)",
+        ));
+    };
+
+    if !chain.rest.is_empty() || chain.first.commands.len() != 1 {
+        return Err(String::from(
+            "value must be a single command (use a function for complex logic)",
+        ));
+    }
+
+    chain
+        .first
+        .commands
+        .into_iter()
+        .next()
+        .ok_or_else(|| String::from("empty command"))
+}
+
+fn shell_quote(value: &str) -> String {
+    let mut out = String::from("'");
+
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out.push('\'');
+    out
 }
 
 fn expand_error_msg(err: ExpandError) -> String {
@@ -642,8 +991,6 @@ fn expand_error_msg(err: ExpandError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::parser::parse;
 
@@ -908,7 +1255,10 @@ mod tests {
             "set x global\nfunction demo\n  set x local\n  set -g seen $argv[1] $argv[-1] $x\nend\ndemo first mid last",
         );
         assert_eq!(res.status, 0);
-        assert_eq!(shell.vars().get("x"), Some(Value::Text(String::from("global"))));
+        assert_eq!(
+            shell.vars().get("x"),
+            Some(Value::Text(String::from("global")))
+        );
         assert_eq!(shell.vars().get("argv"), None);
         assert_eq!(
             shell.vars().get("seen"),
@@ -928,7 +1278,10 @@ mod tests {
 
         assert_eq!(run(&mut shell, "not find_it a hit b").status, 0);
 
-        let fallback = run(&mut shell, "function keep_status\n  false\n  return\nend\nkeep_status");
+        let fallback = run(
+            &mut shell,
+            "function keep_status\n  false\n  return\nend\nkeep_status",
+        );
         assert_eq!(fallback.status, 1);
 
         let empty = run(&mut shell, "function noop\nend\nfalse\nnoop");
@@ -978,5 +1331,122 @@ mod tests {
             Some(Value::Text(text)) => assert!(text.starts_with("cargo ")),
             other => panic!("expected captured function output, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn evaluates_source_in_current_scope_with_early_return() {
+        let dir = TempDir::new("source");
+        let helper = dir.0.join("helper.teesh");
+        fs::write(
+            &helper,
+            "set loaded yes\nfunction bump\n  set -g bumped $argv[1]\nend\nreturn 3\nset skipped nope\n",
+        )
+        .expect("write helper");
+
+        let broken = dir.0.join("broken.teesh");
+        fs::write(&broken, "set before 1\nif true\n").expect("write broken");
+
+        let loop_file = dir.0.join("loop.teesh");
+        fs::write(&loop_file, "source loop.teesh\n").expect("write loop");
+
+        let mut shell = Shell::with_state(Vars::new(), dir.0.clone(), IoMode::Null);
+
+        let res = run(&mut shell, "source helper.teesh\nbump ok");
+        assert_eq!(res.status, 0);
+        assert_eq!(
+            shell.vars().get("loaded"),
+            Some(Value::Text(String::from("yes")))
+        );
+        assert_eq!(
+            shell.vars().get("bumped"),
+            Some(Value::Text(String::from("ok")))
+        );
+        assert_eq!(shell.vars().get("skipped"), None);
+
+        let ret_status = run(&mut shell, "source helper.teesh");
+        assert_eq!(ret_status.status, 3);
+
+        let syntax = run(&mut shell, "source broken.teesh");
+        assert_eq!(syntax.status, 2);
+        assert!(syntax.stderr.contains("syntax error"));
+        assert_eq!(shell.vars().get("before"), None);
+
+        let missing = run(&mut shell, "source missing.teesh");
+        assert_eq!(missing.status, 1);
+        assert!(missing.stderr.contains("missing.teesh"));
+
+        let is_dir = run(&mut shell, "source .");
+        assert_eq!(is_dir.status, 1);
+        assert!(is_dir.stderr.contains("directory"));
+
+        let cycle = run(&mut shell, "source loop.teesh");
+        assert_eq!(cycle.status, 1);
+        assert!(cycle.stderr.contains("maximum source depth"));
+    }
+
+    #[test]
+    fn evaluates_aliases_and_unalias() {
+        let dir = TempDir::new("alias");
+        let mut shell = test_shell(dir.0.clone());
+
+        let res = run(
+            &mut shell,
+            "alias cv='cargo --version'\nset out $(cv)\ncv > out.txt",
+        );
+        assert_eq!(res.status, 0);
+
+        match shell.vars().get("out") {
+            Some(Value::Text(text)) => assert!(text.starts_with("cargo ")),
+            other => panic!("expected aliased output, got {other:?}"),
+        }
+
+        let file_out = fs::read_to_string(dir.0.join("out.txt")).expect("read out.txt");
+        assert!(file_out.starts_with("cargo "));
+
+        let dynamic = run(
+            &mut shell,
+            "set target beta\nalias mark 'set seen $target'\nmark\nset target gamma\nmark",
+        );
+        assert_eq!(dynamic.status, 0);
+        assert_eq!(
+            shell.vars().get("seen"),
+            Some(Value::Text(String::from("gamma")))
+        );
+
+        let multi = run(
+            &mut shell,
+            "alias absent 'not test -e'\nabsent definitely_missing_xyz",
+        );
+        assert_eq!(multi.status, 0);
+
+        let listed = run(&mut shell, "set shown $(alias cv)");
+        assert_eq!(listed.status, 0);
+        assert_eq!(
+            shell.vars().get("shown"),
+            Some(Value::Text(String::from("alias cv='cargo --version'")))
+        );
+
+        let self_ref = run(
+            &mut shell,
+            "alias cargo 'cargo --version'\nset self_out $(cargo)",
+        );
+        assert_eq!(self_ref.status, 0);
+
+        match shell.vars().get("self_out") {
+            Some(Value::Text(text)) => assert!(text.starts_with("cargo ")),
+            other => panic!("expected self-referencing alias output, got {other:?}"),
+        }
+
+        let removed = run(&mut shell, "unalias cv\nalias cv");
+        assert_eq!(removed.status, 1);
+        assert!(removed.stderr.contains("not found"));
+
+        let bad_multi = run(&mut shell, "alias bad 'true && false'");
+        assert_eq!(bad_multi.status, 1);
+        assert!(bad_multi.stderr.contains("single command"));
+
+        let bad_builtin = run(&mut shell, "alias set 'true'");
+        assert_eq!(bad_builtin.status, 1);
+        assert!(bad_builtin.stderr.contains("cannot redefine builtin"));
     }
 }
