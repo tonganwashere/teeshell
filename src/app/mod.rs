@@ -1,6 +1,7 @@
 use std::env;
-use std::io;
+use std::io::{self, Read};
 use std::panic;
+use std::path::Path;
 
 use reedline::History;
 
@@ -9,17 +10,20 @@ use crate::editor::{Editor, ReadOutcome};
 use crate::history::{DEFAULT_CAPACITY, FilteredHistory};
 use crate::parser::{ParseError, format_error, parse};
 use crate::platform;
-use crate::shell::evaluator::Shell;
+use crate::shell::evaluator::{MAX_SCRIPT_BYTES, Shell, read_script_file};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     safe_mode: bool,
     command: Option<String>,
+    script: Option<String>,
+    script_args: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum RunMode {
     Command(String),
+    Script { path: String, args: Vec<String> },
     Interactive,
     NonInteractive,
 }
@@ -58,6 +62,7 @@ pub fn run() -> i32 {
             Some(code) => code,
             None => shell.vars().status(),
         },
+        RunMode::Script { path, args } => run_script_file(&mut shell, &path, &args),
         RunMode::NonInteractive => run_non_interactive(&mut shell),
         RunMode::Interactive => match history {
             Some(history) => run_interactive(&mut shell, &config, history),
@@ -88,7 +93,30 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 out.command = Some(cmd.clone());
                 idx += 2;
             }
-            other => return Err(format!("unknown argument: {other}")),
+            "--" => {
+                if let Some(path) = args.get(idx + 1) {
+                    if out.command.is_some() {
+                        return Err(String::from("cannot combine -c with a script file"));
+                    }
+
+                    out.script = Some(path.clone());
+                    out.script_args = args[idx + 2..].to_vec();
+                }
+
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            path => {
+                if out.command.is_some() {
+                    return Err(String::from("cannot combine -c with a script file"));
+                }
+
+                out.script = Some(String::from(path));
+                out.script_args = args[idx + 1..].to_vec();
+                break;
+            }
         }
     }
 
@@ -98,6 +126,13 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 fn select_mode(args: &CliArgs, interactive_tty: bool) -> RunMode {
     if let Some(cmd) = &args.command {
         return RunMode::Command(cmd.clone());
+    }
+
+    if let Some(path) = &args.script {
+        return RunMode::Script {
+            path: path.clone(),
+            args: args.script_args.clone(),
+        };
     }
 
     if interactive_tty {
@@ -160,23 +195,68 @@ fn init_history(config: &Config, safe_mode: bool) -> io::Result<Box<dyn History>
     }
 }
 
-fn run_non_interactive(shell: &mut Shell) -> i32 {
-    loop {
-        let mut line = String::new();
-
-        match io::stdin().read_line(&mut line) {
-            Ok(0) => return shell.vars().status(),
-            Ok(_) => {}
-            Err(err) => {
-                eprintln!("teesh: could not read input: {err}");
-                return 1;
-            }
-        }
-
-        if let Some(code) = run_line(shell, &line) {
-            return code;
-        }
+fn run_script_file(shell: &mut Shell, path: &str, args: &[String]) -> i32 {
+    if path.is_empty() {
+        eprintln!("teesh: empty script path");
+        return 1;
     }
+
+    let content = match read_script_file(Path::new(path), path) {
+        Ok(text) => text,
+        Err(msg) => {
+            eprintln!("teesh: {msg}");
+            return 1;
+        }
+    };
+
+    let program = match parse(&content) {
+        Ok(program) => program,
+        Err(err) => {
+            eprintln!("teesh: {path}: {}", format_error(&content, &err));
+            shell.set_status(2);
+            return 2;
+        }
+    };
+
+    shell.set_argv(args);
+    let outcome = shell.eval_program(&program);
+
+    if !outcome.stderr.is_empty() {
+        eprint!("{}", outcome.stderr);
+    }
+
+    outcome.should_exit.unwrap_or(outcome.status)
+}
+
+fn run_non_interactive(shell: &mut Shell) -> i32 {
+    let content = match read_stdin_script() {
+        Ok(text) => text,
+        Err(msg) => {
+            eprintln!("teesh: {msg}");
+            return 1;
+        }
+    };
+
+    match run_line(shell, &content) {
+        Some(code) => code,
+        None => shell.vars().status(),
+    }
+}
+
+fn read_stdin_script() -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let limit = MAX_SCRIPT_BYTES + 1;
+
+    io::stdin()
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("could not read input: {err}"))?;
+
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err(String::from("input too large"));
+    }
+
+    String::from_utf8(bytes).map_err(|_| String::from("input is not valid UTF-8"))
 }
 
 fn run_interactive(shell: &mut Shell, config: &Config, history: Box<dyn History>) -> i32 {
@@ -259,8 +339,30 @@ mod tests {
             RunMode::Command(String::from("echo hi"))
         );
 
+        let script =
+            parse_args(&strs(&["demo.teesh", "--flag", "-c", "val"])).expect("script args");
+        assert!(!script.safe_mode);
+        assert_eq!(
+            select_mode(&script, true),
+            RunMode::Script {
+                path: String::from("demo.teesh"),
+                args: strs(&["--flag", "-c", "val"]),
+            }
+        );
+
+        let dashed = parse_args(&strs(&["--no-config", "--", "-odd.teesh", "hi"])).expect("dashed");
+        assert!(dashed.safe_mode);
+        assert_eq!(
+            select_mode(&dashed, false),
+            RunMode::Script {
+                path: String::from("-odd.teesh"),
+                args: strs(&["hi"]),
+            }
+        );
+
         assert!(parse_args(&strs(&["-c"])).is_err());
         assert!(parse_args(&strs(&["-c", "a", "-c", "b"])).is_err());
+        assert!(parse_args(&strs(&["-c", "a", "demo.teesh"])).is_err());
         assert!(parse_args(&strs(&["--bogus"])).is_err());
     }
 

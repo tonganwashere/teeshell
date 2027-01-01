@@ -17,7 +17,21 @@ use crate::shell::expand::{ExpandError, expand_word_with};
 use crate::shell::variables::{Value, VarError, VarScope, Vars};
 
 const MAX_CALL_DEPTH: usize = 64;
-const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn read_script_file(path: &Path, label: &str) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|err| format!("{label}: {err}"))?;
+
+    if meta.is_dir() {
+        return Err(format!("{label}: is a directory"));
+    }
+
+    if meta.len() > MAX_SCRIPT_BYTES {
+        return Err(format!("{label}: file too large"));
+    }
+
+    fs::read_to_string(path).map_err(|err| format!("{label}: {err}"))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct EvalOutcome {
@@ -109,6 +123,12 @@ impl Shell {
 
     pub fn set_status(&mut self, code: i32) {
         self.vars.set_status(code);
+    }
+
+    pub fn set_argv(&mut self, args: &[String]) {
+        let _ = self
+            .vars
+            .set_scoped("argv", Value::List(args.to_vec()), VarScope::Global, false);
     }
 
     pub fn snapshot(&self) -> ShellSnapshot {
@@ -539,31 +559,10 @@ impl Shell {
         }
 
         let path = self.cwd.join(raw);
-        let meta = match fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) => {
-                let msg = format!("source: {raw}: {err}\n");
-                self.record_error(&mut ctx.outcome, 1, &msg);
-                return;
-            }
-        };
-
-        if meta.is_dir() {
-            let msg = format!("source: {raw}: is a directory\n");
-            self.record_error(&mut ctx.outcome, 1, &msg);
-            return;
-        }
-
-        if meta.len() > MAX_SCRIPT_BYTES {
-            let msg = format!("source: {raw}: file too large\n");
-            self.record_error(&mut ctx.outcome, 1, &msg);
-            return;
-        }
-
-        let content = match fs::read_to_string(&path) {
+        let content = match read_script_file(&path, raw) {
             Ok(text) => text,
-            Err(err) => {
-                let msg = format!("source: {raw}: {err}\n");
+            Err(msg) => {
+                let msg = format!("source: {msg}\n");
                 self.record_error(&mut ctx.outcome, 1, &msg);
                 return;
             }

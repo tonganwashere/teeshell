@@ -189,3 +189,70 @@ fn warns_on_broken_config_and_skips_it_in_safe_mode() {
     assert!(safe.stdout.starts_with("cargo "));
     assert!(safe.stderr.is_empty(), "stderr: {}", safe.stderr);
 }
+
+#[test]
+fn runs_script_file_with_shebang_argv_and_multiline_blocks() {
+    let dir = TempDir::new("script_file");
+    let script_path = dir.0.join("demo.teesh");
+
+    #[cfg(unix)]
+    let print_cmd = "echo";
+    #[cfg(windows)]
+    let print_cmd = "cmd /c echo";
+
+    let script = format!(
+        "#!/usr/bin/env teesh\n\
+         function shout\n\
+           {print_cmd} fn:$argv[1]\n\
+         end\n\
+         if test $argv[1] = --first\n\
+           shout $argv[-1]\n\
+         end\n\
+         for item in $argv\n\
+           {print_cmd} arg:$item\n\
+         end\n"
+    );
+    fs::write(&script_path, script).expect("write script");
+
+    let res = run_teesh_with(
+        &dir.0,
+        &["--no-config", "demo.teesh", "--first", "second"],
+        &[],
+        None,
+    );
+    assert_eq!(res.status, 0, "stderr: {}", res.stderr);
+    assert!(res.stdout.contains("fn:second"), "stdout: {}", res.stdout);
+    assert!(res.stdout.contains("arg:--first"), "stdout: {}", res.stdout);
+    assert!(res.stdout.contains("arg:second"), "stdout: {}", res.stdout);
+
+    let broken_path = dir.0.join("broken.teesh");
+    fs::write(&broken_path, format!("{print_cmd} never\nif true\n")).expect("write broken");
+
+    let broken = run_teesh_with(&dir.0, &["--no-config", "broken.teesh"], &[], None);
+    assert_eq!(broken.status, 2);
+    assert!(broken.stdout.is_empty(), "stdout: {}", broken.stdout);
+    assert!(
+        broken.stderr.contains("broken.teesh") && broken.stderr.contains("line 2"),
+        "stderr: {}",
+        broken.stderr
+    );
+
+    let missing = run_teesh_with(&dir.0, &["--no-config", "missing.teesh"], &[], None);
+    assert_eq!(missing.status, 1);
+    assert!(missing.stderr.contains("missing.teesh"));
+
+    let piped = run_teesh(
+        &dir.0,
+        &format!(
+            "for word in alpha beta\n\
+               {print_cmd} piped:$word\n\
+             end\n"
+        ),
+    );
+    assert_eq!(piped.status, 0, "stderr: {}", piped.stderr);
+    assert!(
+        piped.stdout.contains("piped:alpha") && piped.stdout.contains("piped:beta"),
+        "stdout: {}",
+        piped.stdout
+    );
+}
