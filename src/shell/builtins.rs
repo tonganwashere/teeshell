@@ -34,7 +34,8 @@ impl BuiltinResult {
 }
 
 pub const BUILTIN_NAMES: &[&str] = &[
-    "cd", "set", "export", "unset", "exit", "test", "true", "false", "break", "continue", "not",
+    "cd", "set", "export", "unset", "exit", "test", "true", "false", "break", "continue", "return",
+    "not",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -53,6 +54,7 @@ pub fn builtin_description(name: &str) -> Option<&'static str> {
         "false" => Some("exit with status 1"),
         "break" => Some("exit the current loop"),
         "continue" => Some("skip to the next loop iteration"),
+        "return" => Some("return from the current function"),
         "not" => Some("invert a command's exit status"),
         _ => None,
     }
@@ -197,14 +199,20 @@ fn builtin_unset(args: &[String], vars: &mut Vars) -> BuiltinResult {
     BuiltinResult::ok()
 }
 
+pub(crate) fn parse_status_arg(cmd: &str, args: &[String], current: i32) -> Result<i32, String> {
+    match args {
+        [] => Ok(current),
+        [arg] => arg
+            .parse::<i32>()
+            .map_err(|_| format!("{cmd}: invalid status: {arg}\n")),
+        _ => Err(format!("{cmd}: too many arguments\n")),
+    }
+}
+
 fn builtin_exit(args: &[String], vars: &Vars) -> BuiltinResult {
-    let code = match args {
-        [] => vars.status(),
-        [arg] => match arg.parse::<i32>() {
-            Ok(n) => n,
-            Err(_) => return BuiltinResult::err(format!("exit: invalid status: {arg}\n")),
-        },
-        _ => return BuiltinResult::err(String::from("exit: too many arguments\n")),
+    let code = match parse_status_arg("exit", args, vars.status()) {
+        Ok(n) => n,
+        Err(msg) => return BuiltinResult::err(msg),
     };
 
     BuiltinResult {

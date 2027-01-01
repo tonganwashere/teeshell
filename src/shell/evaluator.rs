@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
@@ -9,9 +10,11 @@ use crate::parser::ast::{
 };
 use crate::platform;
 use crate::shell::ShellSnapshot;
-use crate::shell::builtins::{is_builtin, run_builtin};
+use crate::shell::builtins::{is_builtin, parse_status_arg, run_builtin};
 use crate::shell::expand::{ExpandError, expand_word_with};
-use crate::shell::variables::{Value, VarError, Vars};
+use crate::shell::variables::{Value, VarError, VarScope, Vars};
+
+const MAX_CALL_DEPTH: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct EvalOutcome {
@@ -25,6 +28,7 @@ enum Flow {
     Normal,
     Break,
     Continue,
+    Return,
 }
 
 struct EvalContext {
@@ -32,6 +36,7 @@ struct EvalContext {
     stdout: Option<String>,
     flow: Flow,
     loop_depth: usize,
+    fn_depth: usize,
 }
 
 impl EvalContext {
@@ -49,6 +54,7 @@ pub struct Shell {
     vars: Vars,
     cwd: PathBuf,
     io_mode: IoMode,
+    functions: HashMap<String, Program>,
 }
 
 impl Default for Shell {
@@ -67,11 +73,17 @@ impl Shell {
             vars,
             cwd,
             io_mode: IoMode::Inherit,
+            functions: HashMap::new(),
         }
     }
 
     pub fn with_state(vars: Vars, cwd: PathBuf, io_mode: IoMode) -> Shell {
-        Shell { vars, cwd, io_mode }
+        Shell {
+            vars,
+            cwd,
+            io_mode,
+            functions: HashMap::new(),
+        }
     }
 
     pub fn vars(&self) -> &Vars {
@@ -105,6 +117,7 @@ impl Shell {
             stdout: None,
             flow: Flow::Normal,
             loop_depth: 0,
+            fn_depth: 0,
         };
 
         self.run_program(program, &mut ctx);
@@ -112,7 +125,12 @@ impl Shell {
     }
 
     fn capture_program(&self, program: &Program) -> CaptureResult {
-        let mut sub = Shell::with_state(self.vars.clone(), self.cwd.clone(), self.io_mode);
+        let mut sub = Shell {
+            vars: self.vars.clone(),
+            cwd: self.cwd.clone(),
+            io_mode: self.io_mode,
+            functions: self.functions.clone(),
+        };
         let mut ctx = EvalContext {
             outcome: EvalOutcome {
                 status: sub.vars.status(),
@@ -122,6 +140,7 @@ impl Shell {
             stdout: Some(String::new()),
             flow: Flow::Normal,
             loop_depth: 0,
+            fn_depth: 0,
         };
 
         sub.run_program(program, &mut ctx);
@@ -139,12 +158,14 @@ impl Shell {
                 Statement::If(stmt) => self.eval_if(stmt, ctx),
                 Statement::For(stmt) => self.eval_for(stmt, ctx),
                 Statement::While(stmt) => self.eval_while(stmt, ctx),
-                Statement::Function(_) => {
-                    self.record_error(
-                        &mut ctx.outcome,
-                        1,
-                        "teesh: functions are not implemented yet\n",
-                    );
+                Statement::Function(def) => {
+                    if is_builtin(&def.name) {
+                        let msg = format!("teesh: cannot redefine builtin '{}'\n", def.name);
+                        self.record_error(&mut ctx.outcome, 1, &msg);
+                    } else {
+                        self.functions.insert(def.name.clone(), def.body.clone());
+                        self.record_status(&mut ctx.outcome, 0);
+                    }
                 }
             }
 
@@ -220,6 +241,7 @@ impl Shell {
                     break;
                 }
                 Flow::Continue => ctx.flow = Flow::Normal,
+                Flow::Return => break,
                 Flow::Normal => {}
             }
         }
@@ -247,6 +269,7 @@ impl Shell {
                     ctx.flow = Flow::Normal;
                     continue;
                 }
+                Flow::Return => break,
                 Flow::Normal => {}
             }
 
@@ -268,6 +291,7 @@ impl Shell {
                     break;
                 }
                 Flow::Continue => ctx.flow = Flow::Normal,
+                Flow::Return => break,
                 Flow::Normal => {}
             }
         }
@@ -377,6 +401,7 @@ impl Shell {
             match program.as_str() {
                 "break" => self.eval_loop_control("break", args, Flow::Break, ctx),
                 "continue" => self.eval_loop_control("continue", args, Flow::Continue, ctx),
+                "return" => self.eval_return(args, ctx),
                 _ => {
                     if let Some(res) = run_builtin(program, args, &mut self.vars, &mut self.cwd) {
                         ctx.outcome.stderr.push_str(&res.stderr);
@@ -385,6 +410,15 @@ impl Shell {
                     }
                 }
             }
+        } else if let Some(body) = self.functions.get(program).cloned() {
+            if !redirects.is_empty() {
+                let msg =
+                    format!("teesh: redirection on function '{program}' is not supported yet\n");
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                return;
+            }
+
+            self.eval_function(&body, args, ctx);
         } else {
             let stage = PipelineStage {
                 program: program.clone(),
@@ -421,6 +455,59 @@ impl Shell {
 
         ctx.flow = flow;
         self.record_status(&mut ctx.outcome, 0);
+    }
+
+    fn eval_return(&mut self, args: &[String], ctx: &mut EvalContext) {
+        if ctx.fn_depth == 0 {
+            self.record_error(&mut ctx.outcome, 1, "return: not inside a function\n");
+            return;
+        }
+
+        let code = match parse_status_arg("return", args, self.vars.status()) {
+            Ok(n) => n,
+            Err(msg) => {
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                return;
+            }
+        };
+
+        ctx.flow = Flow::Return;
+        self.record_status(&mut ctx.outcome, code);
+    }
+
+    fn eval_function(&mut self, body: &Program, args: &[String], ctx: &mut EvalContext) {
+        if ctx.fn_depth >= MAX_CALL_DEPTH {
+            self.record_error(
+                &mut ctx.outcome,
+                1,
+                "teesh: maximum function call depth exceeded\n",
+            );
+            return;
+        }
+
+        if body.statements.is_empty() {
+            self.record_status(&mut ctx.outcome, 0);
+            return;
+        }
+
+        let saved_loop_depth = ctx.loop_depth;
+        ctx.loop_depth = 0;
+        ctx.fn_depth += 1;
+        self.vars.push_scope();
+
+        let _ = self
+            .vars
+            .set_scoped("argv", Value::List(args.to_vec()), VarScope::Local, false);
+
+        self.run_program(body, ctx);
+
+        if ctx.flow == Flow::Return {
+            ctx.flow = Flow::Normal;
+        }
+
+        self.vars.pop_scope();
+        ctx.fn_depth -= 1;
+        ctx.loop_depth = saved_loop_depth;
     }
 
     fn run_stages(&mut self, stages: &[PipelineStage], ctx: &mut EvalContext) {
@@ -810,5 +897,86 @@ mod tests {
         let bad_cont = run(&mut shell, "continue");
         assert_eq!(bad_cont.status, 1);
         assert!(bad_cont.stderr.contains("not inside a loop"));
+    }
+
+    #[test]
+    fn evaluates_functions_argv_scoping_and_return() {
+        let mut shell = Shell::with_state(Vars::new(), std::env::temp_dir(), IoMode::Null);
+
+        let res = run(
+            &mut shell,
+            "set x global\nfunction demo\n  set x local\n  set -g seen $argv[1] $argv[-1] $x\nend\ndemo first mid last",
+        );
+        assert_eq!(res.status, 0);
+        assert_eq!(shell.vars().get("x"), Some(Value::Text(String::from("global"))));
+        assert_eq!(shell.vars().get("argv"), None);
+        assert_eq!(
+            shell.vars().get("seen"),
+            Some(Value::List(vec![
+                String::from("first"),
+                String::from("last"),
+                String::from("local"),
+            ]))
+        );
+
+        let early = run(
+            &mut shell,
+            "function find_it\n  for item in $argv\n    if test $item = hit\n      return 7\n    end\n  end\n  set -g reached yes\n  return 0\nend\nfind_it a hit b",
+        );
+        assert_eq!(early.status, 7);
+        assert_eq!(shell.vars().get("reached"), None);
+
+        assert_eq!(run(&mut shell, "not find_it a hit b").status, 0);
+
+        let fallback = run(&mut shell, "function keep_status\n  false\n  return\nend\nkeep_status");
+        assert_eq!(fallback.status, 1);
+
+        let empty = run(&mut shell, "function noop\nend\nfalse\nnoop");
+        assert_eq!(empty.status, 0);
+
+        let nested = run(
+            &mut shell,
+            "function inner\n  set -g inner_arg $argv[1]\nend\nfunction outer\n  inner $argv[2]\n  set -g outer_arg $argv[1]\nend\nouter one two",
+        );
+        assert_eq!(nested.status, 0);
+        assert_eq!(
+            shell.vars().get("inner_arg"),
+            Some(Value::Text(String::from("two")))
+        );
+        assert_eq!(
+            shell.vars().get("outer_arg"),
+            Some(Value::Text(String::from("one")))
+        );
+
+        let isolated_break = run(
+            &mut shell,
+            "function bad_break\n  break\nend\nfor i in a b\n  bad_break\nend",
+        );
+        assert_eq!(isolated_break.status, 1);
+        assert!(isolated_break.stderr.contains("not inside a loop"));
+
+        let bad_return = run(&mut shell, "return 0");
+        assert_eq!(bad_return.status, 1);
+        assert!(bad_return.stderr.contains("not inside a function"));
+
+        let bad_redef = run(&mut shell, "function set\n  true\nend");
+        assert_eq!(bad_redef.status, 1);
+        assert!(bad_redef.stderr.contains("cannot redefine builtin"));
+
+        let recurse = run(&mut shell, "function boom\n  boom\nend\nboom");
+        assert_eq!(recurse.status, 1);
+        assert!(recurse.stderr.contains("maximum function call depth"));
+
+        let mut env_shell = test_shell(std::env::temp_dir());
+        let captured = run(
+            &mut env_shell,
+            "function ver\n  cargo --version\nend\nset out $(ver)",
+        );
+        assert_eq!(captured.status, 0);
+
+        match env_shell.vars().get("out") {
+            Some(Value::Text(text)) => assert!(text.starts_with("cargo ")),
+            other => panic!("expected captured function output, got {other:?}"),
+        }
     }
 }
