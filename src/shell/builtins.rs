@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::platform::{self, ResolveDirError};
 use crate::shell::variables::{Value, VarError, VarScope, Vars};
@@ -12,8 +13,12 @@ pub struct BuiltinResult {
 
 impl BuiltinResult {
     fn ok() -> BuiltinResult {
+        BuiltinResult::status(0)
+    }
+
+    fn status(status: i32) -> BuiltinResult {
         BuiltinResult {
-            status: 0,
+            status,
             stderr: String::new(),
             should_exit: None,
         }
@@ -28,7 +33,9 @@ impl BuiltinResult {
     }
 }
 
-pub const BUILTIN_NAMES: &[&str] = &["cd", "set", "export", "unset", "exit"];
+pub const BUILTIN_NAMES: &[&str] = &[
+    "cd", "set", "export", "unset", "exit", "test", "true", "false",
+];
 
 pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
@@ -41,6 +48,9 @@ pub fn builtin_description(name: &str) -> Option<&'static str> {
         "export" => Some("export a variable to child processes"),
         "unset" => Some("remove a shell variable"),
         "exit" => Some("exit the shell"),
+        "test" => Some("evaluate a conditional expression"),
+        "true" => Some("exit with status 0"),
+        "false" => Some("exit with status 1"),
         _ => None,
     }
 }
@@ -57,6 +67,9 @@ pub fn run_builtin(
         "export" => Some(builtin_export(args, vars)),
         "unset" => Some(builtin_unset(args, vars)),
         "exit" => Some(builtin_exit(args, vars)),
+        "test" => Some(builtin_test(args, cwd)),
+        "true" => Some(BuiltinResult::ok()),
+        "false" => Some(BuiltinResult::status(1)),
         _ => None,
     }
 }
@@ -205,10 +218,93 @@ fn var_error_msg(cmd: &str, name: &str, err: VarError) -> String {
     }
 }
 
+fn builtin_test(args: &[String], cwd: &Path) -> BuiltinResult {
+    match eval_test(args, cwd) {
+        Ok(true) => BuiltinResult::ok(),
+        Ok(false) => BuiltinResult::status(1),
+        Err(msg) => BuiltinResult {
+            status: 2,
+            stderr: format!("test: {msg}\n"),
+            should_exit: None,
+        },
+    }
+}
+
+fn eval_test(mut args: &[String], cwd: &Path) -> Result<bool, String> {
+    let mut invert = false;
+
+    while args.len() >= 2 && args[0] == "!" && !(args.len() == 3 && is_binary_op(&args[1])) {
+        invert = !invert;
+        args = &args[1..];
+    }
+
+    let result = eval_test_inner(args, cwd)?;
+    Ok(if invert { !result } else { result })
+}
+
+fn eval_test_inner(args: &[String], cwd: &Path) -> Result<bool, String> {
+    match args {
+        [] => Ok(false),
+        [value] => Ok(!value.is_empty()),
+        [op, arg] => eval_unary_test(op, arg, cwd),
+        [left, op, right] => eval_binary_test(left, op, right),
+        _ => Err(String::from("too many arguments")),
+    }
+}
+
+fn eval_unary_test(op: &str, arg: &str, cwd: &Path) -> Result<bool, String> {
+    match op {
+        "-n" => Ok(!arg.is_empty()),
+        "-z" => Ok(arg.is_empty()),
+        "-e" => Ok(!arg.is_empty() && fs::metadata(cwd.join(arg)).is_ok()),
+        "-f" => Ok(!arg.is_empty() && fs::metadata(cwd.join(arg)).is_ok_and(|m| m.is_file())),
+        "-d" => Ok(!arg.is_empty() && fs::metadata(cwd.join(arg)).is_ok_and(|m| m.is_dir())),
+        "-L" => Ok(!arg.is_empty()
+            && fs::symlink_metadata(cwd.join(arg)).is_ok_and(|m| m.file_type().is_symlink())),
+        "-s" => Ok(!arg.is_empty()
+            && fs::metadata(cwd.join(arg)).is_ok_and(|m| m.is_file() && m.len() > 0)),
+        _ => Err(format!("unknown operator: {op}")),
+    }
+}
+
+fn is_binary_op(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+    )
+}
+
+fn eval_binary_test(left: &str, op: &str, right: &str) -> Result<bool, String> {
+    match op {
+        "=" | "==" => Ok(left == right),
+        "!=" => Ok(left != right),
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let a = parse_test_int(left)?;
+            let b = parse_test_int(right)?;
+
+            Ok(match op {
+                "-eq" => a == b,
+                "-ne" => a != b,
+                "-lt" => a < b,
+                "-le" => a <= b,
+                "-gt" => a > b,
+                "-ge" => a >= b,
+                _ => false,
+            })
+        }
+        _ => Err(format!("unknown operator: {op}")),
+    }
+}
+
+fn parse_test_int(raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid integer: {raw}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     struct TempDir(PathBuf);
 
@@ -431,5 +527,65 @@ mod tests {
         let mut vars = Vars::new();
         let mut cwd = PathBuf::from(".");
         assert_eq!(run_builtin("ls", &[], &mut vars, &mut cwd), None);
+    }
+
+    #[test]
+    fn runs_test_true_and_false() {
+        let dir = TempDir::new("test_builtin");
+        let sub = dir.0.join("sub");
+        let file = dir.0.join("note.txt");
+        let empty = dir.0.join("empty.txt");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::write(&file, "hi").expect("write file");
+        fs::write(&empty, "").expect("write empty");
+
+        let mut vars = Vars::new();
+        let mut cwd = dir.0.clone();
+
+        assert_eq!(
+            run_builtin("true", &[], &mut vars, &mut cwd)
+                .expect("true")
+                .status,
+            0
+        );
+        assert_eq!(
+            run_builtin("false", &[], &mut vars, &mut cwd)
+                .expect("false")
+                .status,
+            1
+        );
+
+        let mut check = |items: &[&str]| {
+            run_builtin("test", &args(items), &mut vars, &mut cwd)
+                .expect("test")
+                .status
+        };
+
+        assert_eq!(check(&[]), 1);
+        assert_eq!(check(&[""]), 1);
+        assert_eq!(check(&["hi"]), 0);
+        assert_eq!(check(&["!"]), 0);
+        assert_eq!(check(&["!", ""]), 0);
+        assert_eq!(check(&["-n", "ok"]), 0);
+        assert_eq!(check(&["-z", ""]), 0);
+        assert_eq!(check(&["-e", "note.txt"]), 0);
+        assert_eq!(check(&["-f", "note.txt"]), 0);
+        assert_eq!(check(&["-d", "sub"]), 0);
+        assert_eq!(check(&["-d", ""]), 1);
+        assert_eq!(check(&["-s", "note.txt"]), 0);
+        assert_eq!(check(&["-s", "empty.txt"]), 1);
+        assert_eq!(check(&["-s", "sub"]), 1);
+        assert_eq!(check(&["!", "-f", "missing"]), 0);
+        assert_eq!(check(&["a", "=", "a"]), 0);
+        assert_eq!(check(&["a", "!=", "b"]), 0);
+        assert_eq!(check(&["!", "=", "x"]), 1);
+        assert_eq!(check(&["!", "a", "=", "b"]), 0);
+        assert_eq!(check(&["2", "-lt", "10"]), 0);
+        assert_eq!(check(&["10", "-ge", "10"]), 0);
+        assert_eq!(check(&["-5", "-eq", "-5"]), 0);
+        assert_eq!(check(&["2", "-eq", "abc"]), 2);
+        assert_eq!(check(&["!", "2", "-eq", "abc"]), 2);
+        assert_eq!(check(&["-q", "x"]), 2);
+        assert_eq!(check(&["a", "b", "c", "d"]), 2);
     }
 }

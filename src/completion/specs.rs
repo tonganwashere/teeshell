@@ -50,6 +50,19 @@ const SPECS: &[CommandSpec] = &[
         subcommands: &[],
     },
     CommandSpec {
+        command: "test",
+        flags: &[
+            flag("-e", "path exists"),
+            flag("-f", "path is a regular file"),
+            flag("-d", "path is a directory"),
+            flag("-L", "path is a symbolic link"),
+            flag("-s", "file is non-empty"),
+            flag("-n", "string is non-empty"),
+            flag("-z", "string is empty"),
+        ],
+        subcommands: &[],
+    },
+    CommandSpec {
         command: "teesh",
         flags: &[
             flag("-c", "run a command string and exit"),
@@ -383,6 +396,9 @@ mod tests {
 
         let set_flags = run("set -");
         assert!(set_flags.iter().any(|c| c.value == "-g"));
+
+        let test_flags = run("test -");
+        assert!(test_flags.iter().any(|c| c.value == "-f"));
     }
 
     #[test]
