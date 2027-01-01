@@ -34,7 +34,7 @@ impl BuiltinResult {
 }
 
 pub const BUILTIN_NAMES: &[&str] = &[
-    "cd", "set", "export", "unset", "exit", "test", "true", "false",
+    "cd", "set", "export", "unset", "exit", "test", "true", "false", "break", "continue", "not",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -51,6 +51,9 @@ pub fn builtin_description(name: &str) -> Option<&'static str> {
         "test" => Some("evaluate a conditional expression"),
         "true" => Some("exit with status 0"),
         "false" => Some("exit with status 1"),
+        "break" => Some("exit the current loop"),
+        "continue" => Some("skip to the next loop iteration"),
+        "not" => Some("invert a command's exit status"),
         _ => None,
     }
 }

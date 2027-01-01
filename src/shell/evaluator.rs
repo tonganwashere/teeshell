@@ -3,12 +3,15 @@ use std::path::{Path, PathBuf};
 use crate::execution::pipeline::{PipelineError, PipelineStage, capture_pipeline, run_pipeline};
 use crate::execution::redirection::ResolvedRedirect;
 use crate::execution::{ExecError, IoMode};
-use crate::parser::ast::{Chain, ChainOp, Command, Pipeline, Program, Redirect, Statement, Word};
+use crate::parser::ast::{
+    Chain, ChainOp, Command, ForStmt, IfStmt, Pipeline, Program, Redirect, Statement, WhileStmt,
+    Word,
+};
 use crate::platform;
 use crate::shell::ShellSnapshot;
 use crate::shell::builtins::{is_builtin, run_builtin};
 use crate::shell::expand::{ExpandError, expand_word_with};
-use crate::shell::variables::{Value, Vars};
+use crate::shell::variables::{Value, VarError, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct EvalOutcome {
@@ -17,9 +20,24 @@ pub struct EvalOutcome {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+}
+
 struct EvalContext {
     outcome: EvalOutcome,
     stdout: Option<String>,
+    flow: Flow,
+    loop_depth: usize,
+}
+
+impl EvalContext {
+    fn is_unwinding(&self) -> bool {
+        self.outcome.should_exit.is_some() || self.flow != Flow::Normal
+    }
 }
 
 struct CaptureResult {
@@ -85,6 +103,8 @@ impl Shell {
                 stderr: String::new(),
             },
             stdout: None,
+            flow: Flow::Normal,
+            loop_depth: 0,
         };
 
         self.run_program(program, &mut ctx);
@@ -100,6 +120,8 @@ impl Shell {
                 stderr: String::new(),
             },
             stdout: Some(String::new()),
+            flow: Flow::Normal,
+            loop_depth: 0,
         };
 
         sub.run_program(program, &mut ctx);
@@ -114,29 +136,150 @@ impl Shell {
         for stmt in &program.statements {
             match stmt {
                 Statement::Chain(chain) => self.eval_chain(chain, ctx),
-                Statement::If(_)
-                | Statement::For(_)
-                | Statement::While(_)
-                | Statement::Function(_) => {
+                Statement::If(stmt) => self.eval_if(stmt, ctx),
+                Statement::For(stmt) => self.eval_for(stmt, ctx),
+                Statement::While(stmt) => self.eval_while(stmt, ctx),
+                Statement::Function(_) => {
                     self.record_error(
                         &mut ctx.outcome,
                         1,
-                        "teesh: block statements are not implemented yet\n",
+                        "teesh: functions are not implemented yet\n",
                     );
                 }
             }
 
-            if ctx.outcome.should_exit.is_some() {
+            if ctx.is_unwinding() {
                 break;
             }
         }
+    }
+
+    fn eval_if(&mut self, stmt: &IfStmt, ctx: &mut EvalContext) {
+        for branch in &stmt.branches {
+            self.eval_chain(&branch.condition, ctx);
+
+            if ctx.is_unwinding() {
+                return;
+            }
+
+            if ctx.outcome.status == 0 {
+                self.run_program(&branch.body, ctx);
+                return;
+            }
+        }
+
+        self.record_status(&mut ctx.outcome, 0);
+
+        if let Some(else_body) = &stmt.else_body {
+            self.run_program(else_body, ctx);
+        }
+    }
+
+    fn eval_for(&mut self, stmt: &ForStmt, ctx: &mut EvalContext) {
+        let mut items = Vec::new();
+
+        for word in &stmt.items {
+            match self.expand_word_in(word, &mut ctx.outcome.stderr) {
+                Ok(expanded) => items.extend(expanded),
+                Err(msg) => {
+                    self.record_error(&mut ctx.outcome, 1, &msg);
+                    return;
+                }
+            }
+        }
+
+        self.record_status(&mut ctx.outcome, 0);
+
+        if items.is_empty() {
+            return;
+        }
+
+        ctx.loop_depth += 1;
+
+        for item in items {
+            if let Err(err) = self.vars.set(&stmt.var, Value::Text(item)) {
+                let msg = match err {
+                    VarError::ReadOnly => format!("teesh: '{}' is read-only\n", stmt.var),
+                    VarError::InvalidName => {
+                        format!("teesh: invalid variable name: '{}'\n", stmt.var)
+                    }
+                };
+                self.record_error(&mut ctx.outcome, 1, &msg);
+                break;
+            }
+
+            self.run_program(&stmt.body, ctx);
+
+            if ctx.outcome.should_exit.is_some() {
+                break;
+            }
+
+            match ctx.flow {
+                Flow::Break => {
+                    ctx.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue => ctx.flow = Flow::Normal,
+                Flow::Normal => {}
+            }
+        }
+
+        ctx.loop_depth -= 1;
+    }
+
+    fn eval_while(&mut self, stmt: &WhileStmt, ctx: &mut EvalContext) {
+        let mut last_body_status = 0;
+        ctx.loop_depth += 1;
+
+        loop {
+            self.eval_chain(&stmt.condition, ctx);
+
+            if ctx.outcome.should_exit.is_some() {
+                break;
+            }
+
+            match ctx.flow {
+                Flow::Break => {
+                    ctx.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue => {
+                    ctx.flow = Flow::Normal;
+                    continue;
+                }
+                Flow::Normal => {}
+            }
+
+            if ctx.outcome.status != 0 {
+                self.record_status(&mut ctx.outcome, last_body_status);
+                break;
+            }
+
+            self.run_program(&stmt.body, ctx);
+            last_body_status = ctx.outcome.status;
+
+            if ctx.outcome.should_exit.is_some() {
+                break;
+            }
+
+            match ctx.flow {
+                Flow::Break => {
+                    ctx.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue => ctx.flow = Flow::Normal,
+                Flow::Normal => {}
+            }
+        }
+
+        ctx.loop_depth -= 1;
     }
 
     fn eval_chain(&mut self, chain: &Chain, ctx: &mut EvalContext) {
         self.eval_pipeline(&chain.first, ctx);
 
         for step in &chain.rest {
-            if ctx.outcome.should_exit.is_some() {
+            if ctx.is_unwinding() {
                 break;
             }
 
@@ -158,8 +301,9 @@ impl Shell {
         }
 
         let mut stages = Vec::new();
+        let mut invert = false;
 
-        for cmd in &pipeline.commands {
+        for (idx, cmd) in pipeline.commands.iter().enumerate() {
             let (words, redirects) = match self.expand_command(cmd, &mut ctx.outcome.stderr) {
                 Ok(pair) => pair,
                 Err(msg) => {
@@ -168,8 +312,21 @@ impl Shell {
                 }
             };
 
-            let Some((program, args)) = words.split_first() else {
-                self.record_error(&mut ctx.outcome, 1, "teesh: empty command in pipeline\n");
+            let slice = if idx == 0 {
+                let (neg, rest) = strip_leading_not(&words);
+                invert = neg;
+                rest
+            } else {
+                words.as_slice()
+            };
+
+            let Some((program, args)) = slice.split_first() else {
+                let msg = if idx == 0 && invert {
+                    "not: missing command\n"
+                } else {
+                    "teesh: empty command in pipeline\n"
+                };
+                self.record_error(&mut ctx.outcome, 1, msg);
                 return;
             };
 
@@ -181,6 +338,11 @@ impl Shell {
         }
 
         self.run_stages(&stages, ctx);
+
+        if invert && !ctx.is_unwinding() {
+            let flipped = if ctx.outcome.status == 0 { 1 } else { 0 };
+            self.record_status(&mut ctx.outcome, flipped);
+        }
     }
 
     fn eval_single_command(&mut self, cmd: &Command, ctx: &mut EvalContext) {
@@ -192,8 +354,15 @@ impl Shell {
             }
         };
 
-        let Some((program, args)) = words.split_first() else {
-            self.record_status(&mut ctx.outcome, 0);
+        let (invert, slice) = strip_leading_not(&words);
+
+        let Some((program, args)) = slice.split_first() else {
+            if invert {
+                self.record_error(&mut ctx.outcome, 1, "not: missing command\n");
+            } else {
+                self.record_status(&mut ctx.outcome, 0);
+            }
+
             return;
         };
 
@@ -205,21 +374,53 @@ impl Shell {
                 return;
             }
 
-            if let Some(res) = run_builtin(program, args, &mut self.vars, &mut self.cwd) {
-                ctx.outcome.stderr.push_str(&res.stderr);
-                ctx.outcome.should_exit = res.should_exit;
-                self.record_status(&mut ctx.outcome, res.status);
+            match program.as_str() {
+                "break" => self.eval_loop_control("break", args, Flow::Break, ctx),
+                "continue" => self.eval_loop_control("continue", args, Flow::Continue, ctx),
+                _ => {
+                    if let Some(res) = run_builtin(program, args, &mut self.vars, &mut self.cwd) {
+                        ctx.outcome.stderr.push_str(&res.stderr);
+                        ctx.outcome.should_exit = res.should_exit;
+                        self.record_status(&mut ctx.outcome, res.status);
+                    }
+                }
             }
+        } else {
+            let stage = PipelineStage {
+                program: program.clone(),
+                args: args.to_vec(),
+                redirects,
+            };
+            self.run_stages(&[stage], ctx);
+        }
 
+        if invert && !ctx.is_unwinding() {
+            let flipped = if ctx.outcome.status == 0 { 1 } else { 0 };
+            self.record_status(&mut ctx.outcome, flipped);
+        }
+    }
+
+    fn eval_loop_control(
+        &mut self,
+        name: &str,
+        args: &[String],
+        flow: Flow,
+        ctx: &mut EvalContext,
+    ) {
+        if !args.is_empty() {
+            let msg = format!("{name}: too many arguments\n");
+            self.record_error(&mut ctx.outcome, 1, &msg);
             return;
         }
 
-        let stage = PipelineStage {
-            program: program.clone(),
-            args: args.to_vec(),
-            redirects,
-        };
-        self.run_stages(&[stage], ctx);
+        if ctx.loop_depth == 0 {
+            let msg = format!("{name}: not inside a loop\n");
+            self.record_error(&mut ctx.outcome, 1, &msg);
+            return;
+        }
+
+        ctx.flow = flow;
+        self.record_status(&mut ctx.outcome, 0);
     }
 
     fn run_stages(&mut self, stages: &[PipelineStage], ctx: &mut EvalContext) {
@@ -329,6 +530,21 @@ impl Shell {
             }
         }
     }
+}
+
+fn strip_leading_not(mut words: &[String]) -> (bool, &[String]) {
+    let mut invert = false;
+
+    while let Some((first, rest)) = words.split_first() {
+        if first != "not" {
+            break;
+        }
+
+        invert = !invert;
+        words = rest;
+    }
+
+    (invert, words)
 }
 
 fn expand_error_msg(err: ExpandError) -> String {
@@ -514,5 +730,85 @@ mod tests {
         assert_eq!(builtin_redir.status, 1);
         assert!(builtin_redir.stderr.contains("builtin"));
         assert_eq!(shell.vars().get("a"), None);
+    }
+
+    #[test]
+    fn evaluates_if_else_if_else_and_not() {
+        let mut shell = Shell::with_state(Vars::new(), std::env::temp_dir(), IoMode::Null);
+
+        let res = run(
+            &mut shell,
+            "set x 2\nif test $x -eq 1\n  set out one\nelse if test $x -eq 2\n  set out two\nelse\n  set out other\nend",
+        );
+        assert_eq!(res.status, 0);
+        assert_eq!(
+            shell.vars().get("out"),
+            Some(Value::Text(String::from("two")))
+        );
+
+        let no_match = run(&mut shell, "if false\n  set hit 1\nend");
+        assert_eq!(no_match.status, 0);
+        assert_eq!(shell.vars().get("hit"), None);
+
+        let negated = run(
+            &mut shell,
+            "if not test -f definitely_missing_xyz\n  set missing_ok yes\nend",
+        );
+        assert_eq!(negated.status, 0);
+        assert_eq!(
+            shell.vars().get("missing_ok"),
+            Some(Value::Text(String::from("yes")))
+        );
+
+        assert_eq!(run(&mut shell, "not true").status, 1);
+        assert_eq!(run(&mut shell, "not not true").status, 0);
+        assert_eq!(run(&mut shell, "not").status, 1);
+    }
+
+    #[test]
+    fn evaluates_for_while_break_and_continue() {
+        let mut shell = Shell::with_state(Vars::new(), std::env::temp_dir(), IoMode::Null);
+
+        let res = run(
+            &mut shell,
+            "set seen\nfor item in a skip b stop c\n  if test $item = skip\n    continue\n  end\n  if test $item = stop\n    break\n  end\n  set seen $seen $item\nend",
+        );
+        assert_eq!(res.status, 0);
+        assert_eq!(
+            shell.vars().get("seen"),
+            Some(Value::List(vec![String::from("a"), String::from("b")]))
+        );
+
+        let nested = run(
+            &mut shell,
+            "set pairs\nfor a in 1 2\n  for b in x y\n    set pairs $pairs $a$b\n    break\n  end\nend",
+        );
+        assert_eq!(nested.status, 0);
+        assert_eq!(
+            shell.vars().get("pairs"),
+            Some(Value::List(vec![String::from("1x"), String::from("2x")]))
+        );
+
+        let while_res = run(
+            &mut shell,
+            "set step go\nset count\nwhile test $step = go\n  set count $count tick\n  set step done\nend",
+        );
+        assert_eq!(while_res.status, 0);
+        assert_eq!(
+            shell.vars().get("count"),
+            Some(Value::Text(String::from("tick")))
+        );
+
+        assert_eq!(run(&mut shell, "false\nfor x in a b\nend").status, 0);
+        assert_eq!(run(&mut shell, "while false; set nope 1; end").status, 0);
+        assert_eq!(shell.vars().get("nope"), None);
+
+        let bad_break = run(&mut shell, "break");
+        assert_eq!(bad_break.status, 1);
+        assert!(bad_break.stderr.contains("not inside a loop"));
+
+        let bad_cont = run(&mut shell, "continue");
+        assert_eq!(bad_cont.status, 1);
+        assert!(bad_cont.stderr.contains("not inside a loop"));
     }
 }
