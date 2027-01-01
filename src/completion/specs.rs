@@ -41,6 +41,15 @@ const fn sub(
 
 const SPECS: &[CommandSpec] = &[
     CommandSpec {
+        command: "set",
+        flags: &[
+            flag("-l", "set variable in local scope"),
+            flag("-g", "set variable in global scope"),
+            flag("-x", "export variable to child processes"),
+        ],
+        subcommands: &[],
+    },
+    CommandSpec {
         command: "teesh",
         flags: &[
             flag("-c", "run a command string and exit"),
@@ -371,6 +380,9 @@ mod tests {
 
         let teesh_flags = run("teesh --");
         assert!(teesh_flags.iter().any(|c| c.value == "--no-config"));
+
+        let set_flags = run("set -");
+        assert!(set_flags.iter().any(|c| c.value == "-g"));
     }
 
     #[test]

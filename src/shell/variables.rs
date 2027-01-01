@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::iter;
 
 use crate::platform;
 
@@ -37,6 +38,13 @@ impl Value {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarScope {
+    Default,
+    Local,
+    Global,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VarError {
     ReadOnly,
@@ -44,9 +52,15 @@ pub enum VarError {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Vars {
+struct Scope {
     values: HashMap<String, Value>,
     exported: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Vars {
+    global: Scope,
+    locals: Vec<Scope>,
     last_status: i32,
 }
 
@@ -78,8 +92,16 @@ impl Vars {
             return;
         };
 
-        self.values.insert(key.clone(), Value::Text(value));
-        self.exported.insert(key);
+        self.global.values.insert(key.clone(), Value::Text(value));
+        self.global.exported.insert(key);
+    }
+
+    pub fn push_scope(&mut self) {
+        self.locals.push(Scope::default());
+    }
+
+    pub fn pop_scope(&mut self) {
+        self.locals.pop();
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -87,43 +109,85 @@ impl Vars {
             return Some(Value::Text(self.last_status.to_string()));
         }
 
-        self.values.get(name).cloned()
+        self.scopes_rev()
+            .find_map(|scope| scope.values.get(name).cloned())
     }
 
     pub fn set(&mut self, name: &str, value: Value) -> Result<(), VarError> {
+        self.set_scoped(name, value, VarScope::Default, false)
+    }
+
+    pub fn set_scoped(
+        &mut self,
+        name: &str,
+        value: Value,
+        scope: VarScope,
+        export: bool,
+    ) -> Result<(), VarError> {
         validate_name(name)?;
-        self.values.insert(String::from(name), value);
+
+        let target = match scope {
+            VarScope::Default | VarScope::Local => self.current_scope_mut(),
+            VarScope::Global => &mut self.global,
+        };
+
+        target.values.insert(String::from(name), value);
+
+        if export {
+            target.exported.insert(String::from(name));
+        }
+
         Ok(())
     }
 
     pub fn export(&mut self, name: &str, value: Option<Value>) -> Result<(), VarError> {
         validate_name(name)?;
+        let target = self.current_scope_mut();
 
         if let Some(val) = value {
-            self.values.insert(String::from(name), val);
+            target.values.insert(String::from(name), val);
         }
 
-        self.exported.insert(String::from(name));
+        target.exported.insert(String::from(name));
         Ok(())
     }
 
     pub fn unset(&mut self, name: &str) -> Result<(), VarError> {
         validate_name(name)?;
-        self.values.remove(name);
-        self.exported.remove(name);
+
+        for scope in self
+            .locals
+            .iter_mut()
+            .rev()
+            .chain(iter::once(&mut self.global))
+        {
+            let removed_val = scope.values.remove(name).is_some();
+            let removed_exp = scope.exported.remove(name);
+
+            if removed_val || removed_exp {
+                break;
+            }
+        }
+
         Ok(())
     }
 
     pub fn is_exported(&self, name: &str) -> bool {
-        self.exported.contains(name)
+        self.scopes_rev().any(|scope| scope.exported.contains(name))
     }
 
     pub fn exported_env(&self) -> HashMap<String, String> {
         let mut out = HashMap::new();
 
-        for name in &self.exported {
-            if let Some(value) = self.values.get(name) {
-                out.insert(name.clone(), value.join_with(export_separator(name)));
+        for scope in iter::once(&self.global).chain(&self.locals) {
+            for name in &scope.exported {
+                if out.contains_key(name) {
+                    continue;
+                }
+
+                if let Some(value) = self.get(name) {
+                    out.insert(name.clone(), value.join_with(export_separator(name)));
+                }
             }
         }
 
@@ -131,7 +195,10 @@ impl Vars {
     }
 
     pub fn names(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.values.keys().cloned().collect();
+        let mut out: Vec<String> = iter::once(&self.global)
+            .chain(&self.locals)
+            .flat_map(|scope| scope.values.keys().cloned())
+            .collect();
         out.push(String::from("status"));
         out.sort();
         out.dedup();
@@ -139,11 +206,14 @@ impl Vars {
     }
 
     pub fn path_value(&self) -> Option<String> {
-        let value = self.values.get("PATH").or_else(|| {
-            self.values
-                .iter()
-                .find(|(k, _)| platform::is_path_var(k))
-                .map(|(_, v)| v)
+        let value = self.scopes_rev().find_map(|scope| {
+            scope.values.get("PATH").or_else(|| {
+                scope
+                    .values
+                    .iter()
+                    .find(|(k, _)| platform::is_path_var(k))
+                    .map(|(_, v)| v)
+            })
         })?;
 
         let joined = value.join_with(platform::path_list_separator());
@@ -170,6 +240,14 @@ impl Vars {
 
     pub fn set_status(&mut self, code: i32) {
         self.last_status = code;
+    }
+
+    fn current_scope_mut(&mut self) -> &mut Scope {
+        self.locals.last_mut().unwrap_or(&mut self.global)
+    }
+
+    fn scopes_rev(&self) -> impl Iterator<Item = &Scope> {
+        self.locals.iter().rev().chain(iter::once(&self.global))
     }
 }
 
@@ -331,5 +409,37 @@ mod tests {
             assert_eq!(vars.get("BAD_VAL"), None);
             assert!(!vars.is_exported("BAD_VAL"));
         }
+    }
+
+    #[test]
+    fn scopes_local_writes_shadow_globals_and_clean_up_on_pop() {
+        let mut vars = Vars::new();
+        vars.export("APP", Some(Value::Text(s("prod"))))
+            .expect("valid");
+        vars.set("outer", Value::Text(s("keep"))).expect("valid");
+
+        vars.push_scope();
+        vars.set("APP", Value::Text(s("dev"))).expect("valid");
+        vars.set_scoped("tmp", Value::Text(s("1")), VarScope::Local, true)
+            .expect("valid");
+        vars.set_scoped("shared", Value::Text(s("ok")), VarScope::Global, true)
+            .expect("valid");
+
+        assert_eq!(vars.get("APP"), Some(Value::Text(s("dev"))));
+        assert_eq!(vars.get("outer"), Some(Value::Text(s("keep"))));
+        assert_eq!(vars.exported_env().get("APP"), Some(&s("dev")));
+        assert_eq!(vars.exported_env().get("tmp"), Some(&s("1")));
+        assert_eq!(vars.exported_env().get("shared"), Some(&s("ok")));
+
+        vars.unset("APP").expect("valid");
+        assert_eq!(vars.get("APP"), Some(Value::Text(s("prod"))));
+
+        vars.pop_scope();
+        vars.pop_scope();
+        assert_eq!(vars.get("APP"), Some(Value::Text(s("prod"))));
+        assert_eq!(vars.get("tmp"), None);
+        assert!(!vars.is_exported("tmp"));
+        assert_eq!(vars.get("shared"), Some(Value::Text(s("ok"))));
+        assert!(vars.is_exported("shared"));
     }
 }

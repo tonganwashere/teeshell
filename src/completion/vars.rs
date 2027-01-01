@@ -63,7 +63,26 @@ impl CompletionProvider for VarProvider {
 }
 
 pub(crate) fn is_var_name_arg(command: &str, args_before: &[String]) -> bool {
-    command == "unset" || (matches!(command, "set" | "export") && args_before.is_empty())
+    match command {
+        "unset" => true,
+        "export" => args_before.is_empty(),
+        "set" => set_expects_var_name(args_before),
+        _ => false,
+    }
+}
+
+fn set_expects_var_name(args_before: &[String]) -> bool {
+    for (idx, arg) in args_before.iter().enumerate() {
+        if arg == "--" {
+            return idx + 1 == args_before.len();
+        }
+
+        if !arg.starts_with('-') {
+            return false;
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]
@@ -112,6 +131,11 @@ mod tests {
         assert!(set_arg0[0].append_space);
 
         assert!(run("set HOME val", 12, &["HOME", "status"]).is_empty());
+
+        let set_flagged = run("set -gx HO", 10, &["HOME", "status"]);
+        assert_eq!(set_flagged.len(), 1);
+        assert_eq!(set_flagged[0].value, "HOME");
+        assert!(run("set -g HOME val", 15, &["HOME", "status"]).is_empty());
 
         let unset_second = run("unset HOME PA", 13, &["HOME", "PATH", "status"]);
         let names: Vec<&str> = unset_second.iter().map(|c| c.value.as_str()).collect();

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::platform::{self, ResolveDirError};
-use crate::shell::variables::{Value, VarError, Vars};
+use crate::shell::variables::{Value, VarError, VarScope, Vars};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BuiltinResult {
@@ -85,21 +85,65 @@ fn builtin_cd(args: &[String], vars: &mut Vars, cwd: &mut PathBuf) -> BuiltinRes
         }
     };
 
-    let _ = vars.export(
+    let _ = vars.set_scoped(
         "PWD",
-        Some(Value::Text(next.to_string_lossy().into_owned())),
+        Value::Text(next.to_string_lossy().into_owned()),
+        VarScope::Global,
+        true,
     );
     *cwd = next;
     BuiltinResult::ok()
 }
 
 fn builtin_set(args: &[String], vars: &mut Vars) -> BuiltinResult {
-    let (name, values) = match args.split_first() {
+    let mut scope = VarScope::Default;
+    let mut export = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+
+        if arg.starts_with("--") {
+            return BuiltinResult::err(format!("set: unknown option: {arg}\n"));
+        }
+
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+
+        for ch in arg.chars().skip(1) {
+            match ch {
+                'l' => {
+                    if scope == VarScope::Global {
+                        return BuiltinResult::err(String::from("set: cannot combine -l and -g\n"));
+                    }
+
+                    scope = VarScope::Local;
+                }
+                'g' => {
+                    if scope == VarScope::Local {
+                        return BuiltinResult::err(String::from("set: cannot combine -l and -g\n"));
+                    }
+
+                    scope = VarScope::Global;
+                }
+                'x' => export = true,
+                _ => return BuiltinResult::err(format!("set: unknown option: -{ch}\n")),
+            }
+        }
+
+        idx += 1;
+    }
+
+    let (name, values) = match args[idx..].split_first() {
         Some(pair) => pair,
         None => return BuiltinResult::err(String::from("set: missing variable name\n")),
     };
 
-    match vars.set(name, Value::from_items(values.to_vec())) {
+    match vars.set_scoped(name, Value::from_items(values.to_vec()), scope, export) {
         Ok(()) => BuiltinResult::ok(),
         Err(err) => BuiltinResult::err(var_error_msg("set", name, err)),
     }
@@ -223,6 +267,33 @@ mod tests {
             run_builtin("set", &args(&["status", "5"]), &mut vars, &mut cwd).expect("builtin");
         assert_eq!(bad.status, 1);
         assert!(bad.stderr.contains("read-only"));
+
+        vars.push_scope();
+        let local =
+            run_builtin("set", &args(&["-l", "tmp", "1"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(local.status, 0);
+        let global = run_builtin("set", &args(&["-gx", "APP", "teesh"]), &mut vars, &mut cwd)
+            .expect("builtin");
+        assert_eq!(global.status, 0);
+        let dashed = run_builtin("set", &args(&["--", "flags", "-a"]), &mut vars, &mut cwd)
+            .expect("builtin");
+        assert_eq!(dashed.status, 0);
+        assert_eq!(vars.get("flags"), Some(Value::Text(String::from("-a"))));
+
+        let conflict =
+            run_builtin("set", &args(&["-lg", "x", "1"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(conflict.status, 1);
+        assert!(conflict.stderr.contains("-l and -g"));
+
+        let unknown =
+            run_builtin("set", &args(&["-z", "x", "1"]), &mut vars, &mut cwd).expect("builtin");
+        assert_eq!(unknown.status, 1);
+        assert!(unknown.stderr.contains("unknown option"));
+
+        vars.pop_scope();
+        assert_eq!(vars.get("tmp"), None);
+        assert_eq!(vars.get("APP"), Some(Value::Text(String::from("teesh"))));
+        assert!(vars.is_exported("APP"));
     }
 
     #[test]
