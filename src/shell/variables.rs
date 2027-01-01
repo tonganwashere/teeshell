@@ -36,6 +36,24 @@ impl Value {
             Value::List(items) => items.join(sep),
         }
     }
+
+    pub fn get_index(&self, index: i64) -> Option<&str> {
+        let items: &[String] = match self {
+            Value::Text(text) => std::slice::from_ref(text),
+            Value::List(items) => items,
+        };
+
+        if index > 0 {
+            let pos = usize::try_from(index - 1).ok()?;
+            items.get(pos).map(String::as_str)
+        } else if index < 0 {
+            let back = usize::try_from(index.unsigned_abs()).ok()?;
+            let pos = items.len().checked_sub(back)?;
+            items.get(pos).map(String::as_str)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

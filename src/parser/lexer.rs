@@ -15,6 +15,7 @@ pub enum TokenKind {
     DoubleQuoted(String),
     DoubleQuoteEnd,
     Var(String),
+    VarIndex(String, i64),
     SubstStart,
     SubstEnd,
     Space,
@@ -176,6 +177,7 @@ fn is_word_token(kind: &TokenKind) -> bool {
             | TokenKind::SingleQuoted(_)
             | TokenKind::DoubleQuoteEnd
             | TokenKind::Var(_)
+            | TokenKind::VarIndex(_, _)
             | TokenKind::SubstEnd
     )
 }
@@ -255,7 +257,7 @@ fn is_err_to_out_end(input: &str, pos: usize, in_subst: bool, paren_depth: usize
 fn read_operator(input: &str, start: usize) -> Option<Token> {
     let rest = &input[start..];
 
-    // check longer operators before shorter prefixes
+    // longer operators first
     let (kind, len) = if rest.starts_with("&&") {
         (TokenKind::And, 2)
     } else if rest.starts_with("||") {
@@ -370,6 +372,14 @@ fn read_dollar(input: &str, start: usize) -> Result<Token, LexError> {
         });
     }
 
+    if let Some((index, idx_end)) = read_var_index(input, end) {
+        return Ok(Token {
+            kind: TokenKind::VarIndex(String::from(&input[name_start..end]), index),
+            start,
+            end: idx_end,
+        });
+    }
+
     Ok(Token {
         kind: TokenKind::Var(String::from(&input[name_start..end])),
         start,
@@ -390,6 +400,10 @@ fn read_braced_variable(input: &str, start: usize) -> Result<Token, LexError> {
         return Err(LexError { kind, pos: start });
     }
 
+    if input[name_end..].starts_with('[') {
+        return read_braced_indexed(input, start, name_start, name_end);
+    }
+
     match next_char(input, name_end) {
         Some('}') => Ok(Token {
             kind: TokenKind::Var(String::from(&input[name_start..name_end])),
@@ -405,6 +419,83 @@ fn read_braced_variable(input: &str, start: usize) -> Result<Token, LexError> {
             pos: start,
         }),
     }
+}
+
+fn read_braced_indexed(
+    input: &str,
+    start: usize,
+    name_start: usize,
+    name_end: usize,
+) -> Result<Token, LexError> {
+    if let Some((index, after_bracket)) = read_var_index(input, name_end) {
+        return match next_char(input, after_bracket) {
+            Some('}') => Ok(Token {
+                kind: TokenKind::VarIndex(String::from(&input[name_start..name_end]), index),
+                start,
+                end: after_bracket + 1,
+            }),
+            None => Err(LexError {
+                kind: LexErrorKind::UnterminatedVariable,
+                pos: start,
+            }),
+            Some(_) => Err(LexError {
+                kind: LexErrorKind::InvalidVariable,
+                pos: start,
+            }),
+        };
+    }
+
+    let mut pos = name_end + 1;
+
+    if next_char(input, pos) == Some('-') {
+        pos += 1;
+    }
+
+    while let Some(ch) = next_char(input, pos) {
+        if !ch.is_ascii_digit() {
+            return Err(LexError {
+                kind: LexErrorKind::InvalidVariable,
+                pos: start,
+            });
+        }
+
+        pos += 1;
+    }
+
+    Err(LexError {
+        kind: LexErrorKind::UnterminatedVariable,
+        pos: start,
+    })
+}
+
+fn read_var_index(input: &str, start: usize) -> Option<(i64, usize)> {
+    if !input[start..].starts_with('[') {
+        return None;
+    }
+
+    let mut pos = start + 1;
+    let num_start = pos;
+
+    if next_char(input, pos) == Some('-') {
+        pos += 1;
+    }
+
+    let digits_start = pos;
+
+    while let Some(ch) = next_char(input, pos) {
+        if !ch.is_ascii_digit() {
+            break;
+        }
+
+        pos += 1;
+    }
+
+    if pos == digits_start || next_char(input, pos) != Some(']') {
+        return None;
+    }
+
+    let index = input[num_start..pos].parse::<i64>().ok()?;
+    Some((index, pos + 1))
 }
 
 fn read_var_name_end(input: &str, start: usize) -> usize {
@@ -497,7 +588,7 @@ fn read_double_quoted(
             };
 
             match token.kind {
-                TokenKind::Var(_) => {
+                TokenKind::Var(_) | TokenKind::VarIndex(_, _) => {
                     text = flush_text(text, text_start, pos, tokens);
                     pos = token.end;
                     tokens.push(token);
@@ -671,6 +762,10 @@ mod tests {
 
     fn var(s: &str) -> TokenKind {
         Var(String::from(s))
+    }
+
+    fn var_idx(s: &str, idx: i64) -> TokenKind {
+        VarIndex(String::from(s), idx)
     }
 
     fn kinds(input: &str) -> Vec<TokenKind> {
@@ -1039,6 +1134,36 @@ mod tests {
         assert_eq!(lex("${}"), err(LexErrorKind::InvalidVariable, 0));
         assert_eq!(lex("${1a}"), err(LexErrorKind::InvalidVariable, 0));
         assert_eq!(lex("${a-b}"), err(LexErrorKind::InvalidVariable, 0));
+        assert_eq!(lex("${argv[1"), err(LexErrorKind::UnterminatedVariable, 0));
+        assert_eq!(lex("${argv[1]"), err(LexErrorKind::UnterminatedVariable, 0));
+        assert_eq!(lex("${argv[]}"), err(LexErrorKind::InvalidVariable, 0));
+        assert_eq!(lex("${argv[abc]}"), err(LexErrorKind::InvalidVariable, 0));
+        assert_eq!(
+            lex("${argv[999999999999999999999]}"),
+            err(LexErrorKind::InvalidVariable, 0)
+        );
+    }
+
+    #[test]
+    fn lexes_indexed_variables() {
+        assert_eq!(
+            kinds(r#"$argv[1] $argv[-1] ${argv[2]}_x "$argv[1]" $argv[abc]"#),
+            vec![
+                var_idx("argv", 1),
+                Space,
+                var_idx("argv", -1),
+                Space,
+                var_idx("argv", 2),
+                w("_x"),
+                Space,
+                DoubleQuoteStart,
+                var_idx("argv", 1),
+                DoubleQuoteEnd,
+                Space,
+                var("argv"),
+                w("[abc]"),
+            ]
+        );
     }
 
     #[test]

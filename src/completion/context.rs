@@ -131,7 +131,7 @@ pub fn analyze(line: &str, cursor: usize) -> Option<CompletionContext> {
             TokenKind::DoubleQuoteEnd => {
                 frame.double_quote = None;
             }
-            TokenKind::Var(_) => {
+            TokenKind::Var(_) | TokenKind::VarIndex(_, _) => {
                 let raw = &before[token.start..token.end];
                 frame.append_word(token.start, raw);
 

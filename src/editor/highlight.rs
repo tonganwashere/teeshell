@@ -215,7 +215,7 @@ impl Highlighter for TeeHighlighter {
                         in_word = true;
                         self.palette.string
                     }
-                    TokenKind::Var(_) => {
+                    TokenKind::Var(_) | TokenKind::VarIndex(_, _) => {
                         in_word = true;
                         self.palette.variable
                     }
@@ -293,6 +293,7 @@ fn is_word_part(kind: &TokenKind) -> bool {
             | TokenKind::SingleQuoted(_)
             | TokenKind::DoubleQuoteStart
             | TokenKind::Var(_)
+            | TokenKind::VarIndex(_, _)
             | TokenKind::SubstStart
     )
 }

@@ -88,7 +88,9 @@ pub struct Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WordPart {
     Literal(String),
+    Tilde,
     Var(String),
+    VarIndex(String, i64),
     CommandSubst(Program),
     DoubleQuoted(Vec<WordPart>),
 }

@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod lexer;
 
+use std::path::is_separator;
+
 use ast::{
     Chain, ChainOp, ChainStep, Command, ForStmt, FunctionDef, IfBranch, IfStmt, Pipeline, Program,
     Redirect, Statement, WhileStmt, Word, WordPart,
@@ -58,7 +60,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
         }
     };
 
-    let (program, pos) = parse_program(&tokens, 0, StopMode::Top, 0)?;
+    let (program, pos) = parse_program(input, &tokens, 0, StopMode::Top, 0)?;
 
     if pos < tokens.len() {
         return Err(unexpected_at(&tokens, pos));
@@ -68,6 +70,7 @@ pub fn parse(input: &str) -> Result<Program, ParseError> {
 }
 
 fn parse_program(
+    input: &str,
     tokens: &[Token],
     start: usize,
     stop: StopMode,
@@ -81,7 +84,7 @@ fn parse_program(
             break;
         }
 
-        let (stmt, next_pos) = parse_statement(tokens, pos, depth)?;
+        let (stmt, next_pos) = parse_statement(input, tokens, pos, depth)?;
         statements.push(stmt);
         pos = skip_ignored(tokens, next_pos);
 
@@ -97,23 +100,25 @@ fn parse_program(
 }
 
 fn parse_statement(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
 ) -> Result<(Statement, usize), ParseError> {
     match keyword_at(tokens, start) {
-        Some("if") => parse_if(tokens, start, depth),
-        Some("for") => parse_for(tokens, start, depth),
-        Some("while") => parse_while(tokens, start, depth),
-        Some("function") => parse_function(tokens, start, depth),
+        Some("if") => parse_if(input, tokens, start, depth),
+        Some("for") => parse_for(input, tokens, start, depth),
+        Some("while") => parse_while(input, tokens, start, depth),
+        Some("function") => parse_function(input, tokens, start, depth),
         _ => {
-            let (chain, next_pos) = parse_chain(tokens, start, depth)?;
+            let (chain, next_pos) = parse_chain(input, tokens, start, depth)?;
             Ok((Statement::Chain(chain), next_pos))
         }
     }
 }
 
 fn parse_if(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -125,10 +130,10 @@ fn parse_if(
     let mut branches = Vec::new();
 
     loop {
-        let (condition, next_pos) = parse_chain(tokens, pos, depth + 1)?;
+        let (condition, next_pos) = parse_chain(input, tokens, pos, depth + 1)?;
         pos = expect_block_separator(tokens, skip_ignored(tokens, next_pos), if_pos)?;
 
-        let (body, next_pos) = parse_program(tokens, pos, StopMode::IfBranch, depth + 1)?;
+        let (body, next_pos) = parse_program(input, tokens, pos, StopMode::IfBranch, depth + 1)?;
         branches.push(IfBranch { condition, body });
         pos = next_pos;
 
@@ -151,7 +156,8 @@ fn parse_if(
                 }
 
                 pos = expect_block_separator(tokens, after_else, if_pos)?;
-                let (else_body, next_pos) = parse_block_body(tokens, pos, if_pos, depth + 1)?;
+                let (else_body, next_pos) =
+                    parse_block_body(input, tokens, pos, if_pos, depth + 1)?;
                 return Ok((
                     Statement::If(IfStmt {
                         branches,
@@ -166,6 +172,7 @@ fn parse_if(
 }
 
 fn parse_for(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -187,13 +194,13 @@ fn parse_for(
     let mut pos = skip_ignored(tokens, in_pos + 1);
     let mut items = Vec::new();
 
-    while let Some((word, next_pos)) = parse_word(tokens, pos, depth + 1)? {
+    while let Some((word, next_pos)) = parse_word(input, tokens, pos, depth + 1)? {
         items.push(word);
         pos = skip_ignored(tokens, next_pos);
     }
 
     pos = expect_block_separator(tokens, pos, for_pos)?;
-    let (body, next_pos) = parse_block_body(tokens, pos, for_pos, depth + 1)?;
+    let (body, next_pos) = parse_block_body(input, tokens, pos, for_pos, depth + 1)?;
 
     Ok((
         Statement::For(ForStmt {
@@ -206,6 +213,7 @@ fn parse_for(
 }
 
 fn parse_while(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -214,14 +222,15 @@ fn parse_while(
     check_block_depth(depth, while_pos)?;
 
     let pos = skip_ignored(tokens, start + 1);
-    let (condition, next_pos) = parse_chain(tokens, pos, depth + 1)?;
+    let (condition, next_pos) = parse_chain(input, tokens, pos, depth + 1)?;
     let body_pos = expect_block_separator(tokens, skip_ignored(tokens, next_pos), while_pos)?;
-    let (body, end_pos) = parse_block_body(tokens, body_pos, while_pos, depth + 1)?;
+    let (body, end_pos) = parse_block_body(input, tokens, body_pos, while_pos, depth + 1)?;
 
     Ok((Statement::While(WhileStmt { condition, body }), end_pos))
 }
 
 fn parse_function(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -235,7 +244,7 @@ fn parse_function(
     };
 
     let body_pos = expect_block_separator(tokens, skip_ignored(tokens, name_pos + 1), fn_pos)?;
-    let (body, end_pos) = parse_block_body(tokens, body_pos, fn_pos, depth + 1)?;
+    let (body, end_pos) = parse_block_body(input, tokens, body_pos, fn_pos, depth + 1)?;
 
     Ok((
         Statement::Function(FunctionDef {
@@ -258,12 +267,13 @@ fn check_block_depth(depth: usize, block_pos: usize) -> Result<(), ParseError> {
 }
 
 fn parse_block_body(
+    input: &str,
     tokens: &[Token],
     start: usize,
     block_pos: usize,
     depth: usize,
 ) -> Result<(Program, usize), ParseError> {
-    let (body, pos) = parse_program(tokens, start, StopMode::Block, depth)?;
+    let (body, pos) = parse_program(input, tokens, start, StopMode::Block, depth)?;
 
     if keyword_at(tokens, pos) == Some("end") {
         Ok((body, pos + 1))
@@ -361,12 +371,18 @@ fn is_word_part_token(kind: &TokenKind) -> bool {
             | TokenKind::SingleQuoted(_)
             | TokenKind::DoubleQuoteStart
             | TokenKind::Var(_)
+            | TokenKind::VarIndex(_, _)
             | TokenKind::SubstStart
     )
 }
 
-fn parse_chain(tokens: &[Token], start: usize, depth: usize) -> Result<(Chain, usize), ParseError> {
-    let (first, mut pos) = parse_pipeline(tokens, start, depth)?;
+fn parse_chain(
+    input: &str,
+    tokens: &[Token],
+    start: usize,
+    depth: usize,
+) -> Result<(Chain, usize), ParseError> {
+    let (first, mut pos) = parse_pipeline(input, tokens, start, depth)?;
     let mut rest = Vec::new();
 
     while let Some(token) = tokens.get(pos) {
@@ -386,7 +402,7 @@ fn parse_chain(tokens: &[Token], start: usize, depth: usize) -> Result<(Chain, u
             });
         }
 
-        let (pipeline, next_pos) = parse_pipeline(tokens, pos, depth)?;
+        let (pipeline, next_pos) = parse_pipeline(input, tokens, pos, depth)?;
         rest.push(ChainStep { op, pipeline });
         pos = next_pos;
     }
@@ -395,11 +411,12 @@ fn parse_chain(tokens: &[Token], start: usize, depth: usize) -> Result<(Chain, u
 }
 
 fn parse_pipeline(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
 ) -> Result<(Pipeline, usize), ParseError> {
-    let (first, mut pos) = parse_command(tokens, start, depth)?;
+    let (first, mut pos) = parse_command(input, tokens, start, depth)?;
     let mut commands = vec![first];
 
     while let Some(token) = tokens.get(pos) {
@@ -417,7 +434,7 @@ fn parse_pipeline(
             });
         }
 
-        let (cmd, next_pos) = parse_command(tokens, pos, depth)?;
+        let (cmd, next_pos) = parse_command(input, tokens, pos, depth)?;
         commands.push(cmd);
         pos = next_pos;
     }
@@ -426,6 +443,7 @@ fn parse_pipeline(
 }
 
 fn parse_command(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -436,7 +454,7 @@ fn parse_command(
 
     while let Some(token) = tokens.get(pos) {
         if let TokenKind::Redirect(kind) = token.kind {
-            let (redir, next_pos) = parse_redirect(tokens, pos, kind, token.start, depth)?;
+            let (redir, next_pos) = parse_redirect(input, tokens, pos, kind, token.start, depth)?;
             redirects.push(redir);
             pos = skip_ignored(tokens, next_pos);
             continue;
@@ -446,7 +464,7 @@ fn parse_command(
             return Err(unexpected_at(tokens, pos));
         }
 
-        match parse_word(tokens, pos, depth)? {
+        match parse_word(input, tokens, pos, depth)? {
             Some((word, next_pos)) => {
                 words.push(word);
                 pos = skip_ignored(tokens, next_pos);
@@ -463,6 +481,7 @@ fn parse_command(
 }
 
 fn parse_redirect(
+    input: &str,
     tokens: &[Token],
     start: usize,
     kind: RedirectKind,
@@ -475,7 +494,7 @@ fn parse_redirect(
 
     let target_pos = skip_ignored(tokens, start + 1);
 
-    match parse_word(tokens, target_pos, depth)? {
+    match parse_word(input, tokens, target_pos, depth)? {
         Some((word, next_pos)) => Ok((
             Redirect {
                 kind,
@@ -491,6 +510,7 @@ fn parse_redirect(
 }
 
 fn parse_word(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -500,7 +520,11 @@ fn parse_word(
 
     while let Some(token) = tokens.get(pos) {
         match &token.kind {
-            TokenKind::Word(text) | TokenKind::SingleQuoted(text) => {
+            TokenKind::Word(text) => {
+                push_word_part(&mut parts, input, tokens, pos, text);
+                pos += 1;
+            }
+            TokenKind::SingleQuoted(text) => {
                 parts.push(WordPart::Literal(text.clone()));
                 pos += 1;
             }
@@ -508,13 +532,17 @@ fn parse_word(
                 parts.push(WordPart::Var(name.clone()));
                 pos += 1;
             }
+            TokenKind::VarIndex(name, index) => {
+                parts.push(WordPart::VarIndex(name.clone(), *index));
+                pos += 1;
+            }
             TokenKind::DoubleQuoteStart => {
-                let (part, next_pos) = parse_double_quoted(tokens, pos, depth)?;
+                let (part, next_pos) = parse_double_quoted(input, tokens, pos, depth)?;
                 parts.push(part);
                 pos = next_pos;
             }
             TokenKind::SubstStart => {
-                let (part, next_pos) = parse_subst(tokens, pos, depth)?;
+                let (part, next_pos) = parse_subst(input, tokens, pos, depth)?;
                 parts.push(part);
                 pos = next_pos;
             }
@@ -529,7 +557,37 @@ fn parse_word(
     Ok(Some((Word { parts }, pos)))
 }
 
+fn push_word_part(
+    parts: &mut Vec<WordPart>,
+    input: &str,
+    tokens: &[Token],
+    pos: usize,
+    text: &str,
+) {
+    if parts.is_empty() && input[tokens[pos].start..].starts_with('~') {
+        if text == "~" {
+            let glued = tokens
+                .get(pos + 1)
+                .is_some_and(|next| is_word_part_token(&next.kind));
+
+            if !glued {
+                parts.push(WordPart::Tilde);
+                return;
+            }
+        } else if let Some(rest) = text.strip_prefix('~')
+            && rest.starts_with(is_separator)
+        {
+            parts.push(WordPart::Tilde);
+            parts.push(WordPart::Literal(String::from(rest)));
+            return;
+        }
+    }
+
+    parts.push(WordPart::Literal(String::from(text)));
+}
+
 fn parse_double_quoted(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
@@ -550,8 +608,12 @@ fn parse_double_quoted(
                 parts.push(WordPart::Var(name.clone()));
                 pos += 1;
             }
+            TokenKind::VarIndex(name, index) => {
+                parts.push(WordPart::VarIndex(name.clone(), *index));
+                pos += 1;
+            }
             TokenKind::SubstStart => {
-                let (part, next_pos) = parse_subst(tokens, pos, depth)?;
+                let (part, next_pos) = parse_subst(input, tokens, pos, depth)?;
                 parts.push(part);
                 pos = next_pos;
             }
@@ -563,11 +625,12 @@ fn parse_double_quoted(
 }
 
 fn parse_subst(
+    input: &str,
     tokens: &[Token],
     start: usize,
     depth: usize,
 ) -> Result<(WordPart, usize), ParseError> {
-    let (program, pos) = parse_program(tokens, start + 1, StopMode::Top, depth)?;
+    let (program, pos) = parse_program(input, tokens, start + 1, StopMode::Top, depth)?;
 
     match tokens.get(pos) {
         Some(token) if token.kind == TokenKind::SubstEnd => {
@@ -1018,8 +1081,8 @@ mod tests {
     fn never_panics_on_messy_inputs() {
         let alphabet = [
             "a", " ", "\t", "\n", "\r\n", "'", "\"", "\\", "\\\n", "$", "${", "}", "$(", "(", ")",
-            "|", "||", "&&", ";", "#", "<", ">", ">>", "2>", "2>>", "2>&1", "2>&10", "&>", "&>>",
-            "if", "else", "for", "in", "while", "function", "end", "é", "🚀", "\0",
+            "[", "]", "~", "|", "||", "&&", ";", "#", "<", ">", ">>", "2>", "2>>", "2>&1", "2>&10",
+            "&>", "&>>", "if", "else", "for", "in", "while", "function", "end", "é", "🚀", "\0",
         ];
         let mut seed: u64 = 0x1234_5678_9abc_def0;
 

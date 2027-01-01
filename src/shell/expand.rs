@@ -1,3 +1,5 @@
+use std::path::is_separator;
+
 use crate::parser::ast::{Program, Word, WordPart};
 use crate::shell::variables::{Value, Vars};
 
@@ -26,6 +28,17 @@ pub fn expand_word_with(
                 has_value = true;
                 append_all(&mut results, text);
             }
+            WordPart::Tilde => {
+                has_value = true;
+                let expanded = match vars.home_dir() {
+                    Some(home) if word.parts.len() > 1 => {
+                        String::from(home.trim_end_matches(is_separator))
+                    }
+                    Some(home) => home,
+                    None => String::from("~"),
+                };
+                append_all(&mut results, &expanded);
+            }
             WordPart::DoubleQuoted(inner) => {
                 has_value = true;
                 let text = expand_double_quoted(inner, vars, run_subst)?;
@@ -42,6 +55,14 @@ pub fn expand_word_with(
                 }
                 _ => {}
             },
+            WordPart::VarIndex(name, index) => {
+                if let Some(value) = vars.get(name)
+                    && let Some(item) = value.get_index(*index)
+                {
+                    has_value = true;
+                    append_all(&mut results, item);
+                }
+            }
             WordPart::CommandSubst(program) => {
                 let output = run_subst(program).map_err(ExpandError::CommandSubst)?;
                 let lines = split_subst_lines(&output);
@@ -71,9 +92,17 @@ fn expand_double_quoted(
     for part in parts {
         match part {
             WordPart::Literal(text) => out.push_str(text),
+            WordPart::Tilde => out.push('~'),
             WordPart::Var(name) => {
                 if let Some(value) = vars.get(name) {
                     out.push_str(&value.to_joined());
+                }
+            }
+            WordPart::VarIndex(name, index) => {
+                if let Some(value) = vars.get(name)
+                    && let Some(item) = value.get_index(*index)
+                {
+                    out.push_str(item);
                 }
             }
             WordPart::DoubleQuoted(inner) => {
@@ -274,5 +303,63 @@ mod tests {
             expand_word(word, &vars),
             Err(ExpandError::CommandSubst(_))
         ));
+    }
+
+    #[test]
+    fn expands_one_based_and_negative_list_indexes() {
+        let mut vars = Vars::new();
+        vars.set(
+            "argv",
+            Value::List(vec![
+                String::from("first"),
+                String::from("second"),
+                String::from("third"),
+            ]),
+        )
+        .expect("valid");
+        vars.set("single", Value::Text(String::from("only")))
+            .expect("valid");
+
+        assert_eq!(
+            expand_all(
+                r#"echo $argv[1] $argv[-1] "${argv[2]}" $single[1] $single[-1] $argv[0] $argv[9] $argv[-9] "$argv[9]" $missing[1]"#,
+                &vars
+            ),
+            vec!["echo", "first", "third", "second", "only", "only", ""]
+        );
+    }
+
+    #[test]
+    fn expands_unquoted_tilde_and_preserves_quoted_or_escaped() {
+        let mut vars = Vars::new();
+        assert_eq!(
+            expand_all("echo ~ ~/docs", &vars),
+            vec!["echo", "~", "~/docs"]
+        );
+
+        vars.set("HOME", Value::Text(String::from("/home/tongan/")))
+            .expect("valid");
+        vars.set("sub", Value::Text(String::from("notes")))
+            .expect("valid");
+
+        assert_eq!(
+            expand_all(
+                r#"echo ~ ~/docs ~/my\ file ~/$sub '~' "~/docs" \~ \~/docs ~foo ~"""#,
+                &vars
+            ),
+            vec![
+                "echo",
+                "/home/tongan/",
+                "/home/tongan/docs",
+                "/home/tongan/my file",
+                "/home/tongan/notes",
+                "~",
+                "~/docs",
+                "~",
+                "~/docs",
+                "~foo",
+                "~",
+            ]
+        );
     }
 }
