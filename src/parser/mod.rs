@@ -2,8 +2,8 @@ pub mod ast;
 pub mod lexer;
 
 use ast::{
-    Chain, ChainOp, ChainStep, Command, IfBranch, IfStmt, Pipeline, Program, Redirect, Statement,
-    Word, WordPart,
+    Chain, ChainOp, ChainStep, Command, ForStmt, FunctionDef, IfBranch, IfStmt, Pipeline, Program,
+    Redirect, Statement, WhileStmt, Word, WordPart,
 };
 use lexer::{LexErrorKind, RedirectKind, Token, TokenKind, lex};
 
@@ -101,12 +101,16 @@ fn parse_statement(
     start: usize,
     depth: usize,
 ) -> Result<(Statement, usize), ParseError> {
-    if keyword_at(tokens, start) == Some("if") {
-        return parse_if(tokens, start, depth);
+    match keyword_at(tokens, start) {
+        Some("if") => parse_if(tokens, start, depth),
+        Some("for") => parse_for(tokens, start, depth),
+        Some("while") => parse_while(tokens, start, depth),
+        Some("function") => parse_function(tokens, start, depth),
+        _ => {
+            let (chain, next_pos) = parse_chain(tokens, start, depth)?;
+            Ok((Statement::Chain(chain), next_pos))
+        }
     }
-
-    let (chain, next_pos) = parse_chain(tokens, start, depth)?;
-    Ok((Statement::Chain(chain), next_pos))
 }
 
 fn parse_if(
@@ -115,17 +119,10 @@ fn parse_if(
     depth: usize,
 ) -> Result<(Statement, usize), ParseError> {
     let if_pos = tokens[start].start;
-
-    if depth >= MAX_BLOCK_DEPTH {
-        return Err(ParseError {
-            kind: ParseErrorKind::NestingTooDeep,
-            pos: if_pos,
-        });
-    }
+    check_block_depth(depth, if_pos)?;
 
     let mut pos = skip_ignored(tokens, start + 1);
     let mut branches = Vec::new();
-    let mut else_body = None;
 
     loop {
         let (condition, next_pos) = parse_chain(tokens, pos, depth + 1)?;
@@ -140,7 +137,7 @@ fn parse_if(
                 return Ok((
                     Statement::If(IfStmt {
                         branches,
-                        else_body,
+                        else_body: None,
                     }),
                     pos + 1,
                 ));
@@ -154,25 +151,124 @@ fn parse_if(
                 }
 
                 pos = expect_block_separator(tokens, after_else, if_pos)?;
-                let (body, next_pos) = parse_program(tokens, pos, StopMode::Block, depth + 1)?;
-                else_body = Some(body);
-                pos = next_pos;
-                break;
+                let (else_body, next_pos) = parse_block_body(tokens, pos, if_pos, depth + 1)?;
+                return Ok((
+                    Statement::If(IfStmt {
+                        branches,
+                        else_body: Some(else_body),
+                    }),
+                    next_pos,
+                ));
             }
             _ => return Err(unclosed_block_error(tokens, pos, if_pos)),
         }
     }
+}
+
+fn parse_for(
+    tokens: &[Token],
+    start: usize,
+    depth: usize,
+) -> Result<(Statement, usize), ParseError> {
+    let for_pos = tokens[start].start;
+    check_block_depth(depth, for_pos)?;
+
+    let var_pos = skip_ignored(tokens, start + 1);
+    let Some(var) = keyword_at(tokens, var_pos).filter(|name| is_valid_var_name(name)) else {
+        return Err(unexpected_at(tokens, var_pos));
+    };
+
+    let in_pos = skip_ignored(tokens, var_pos + 1);
+
+    if keyword_at(tokens, in_pos) != Some("in") {
+        return Err(unexpected_at(tokens, in_pos));
+    }
+
+    let mut pos = skip_ignored(tokens, in_pos + 1);
+    let mut items = Vec::new();
+
+    while let Some((word, next_pos)) = parse_word(tokens, pos, depth + 1)? {
+        items.push(word);
+        pos = skip_ignored(tokens, next_pos);
+    }
+
+    pos = expect_block_separator(tokens, pos, for_pos)?;
+    let (body, next_pos) = parse_block_body(tokens, pos, for_pos, depth + 1)?;
+
+    Ok((
+        Statement::For(ForStmt {
+            var: String::from(var),
+            items,
+            body,
+        }),
+        next_pos,
+    ))
+}
+
+fn parse_while(
+    tokens: &[Token],
+    start: usize,
+    depth: usize,
+) -> Result<(Statement, usize), ParseError> {
+    let while_pos = tokens[start].start;
+    check_block_depth(depth, while_pos)?;
+
+    let pos = skip_ignored(tokens, start + 1);
+    let (condition, next_pos) = parse_chain(tokens, pos, depth + 1)?;
+    let body_pos = expect_block_separator(tokens, skip_ignored(tokens, next_pos), while_pos)?;
+    let (body, end_pos) = parse_block_body(tokens, body_pos, while_pos, depth + 1)?;
+
+    Ok((Statement::While(WhileStmt { condition, body }), end_pos))
+}
+
+fn parse_function(
+    tokens: &[Token],
+    start: usize,
+    depth: usize,
+) -> Result<(Statement, usize), ParseError> {
+    let fn_pos = tokens[start].start;
+    check_block_depth(depth, fn_pos)?;
+
+    let name_pos = skip_ignored(tokens, start + 1);
+    let Some(name) = keyword_at(tokens, name_pos).filter(|name| is_valid_func_name(name)) else {
+        return Err(unexpected_at(tokens, name_pos));
+    };
+
+    let body_pos = expect_block_separator(tokens, skip_ignored(tokens, name_pos + 1), fn_pos)?;
+    let (body, end_pos) = parse_block_body(tokens, body_pos, fn_pos, depth + 1)?;
+
+    Ok((
+        Statement::Function(FunctionDef {
+            name: String::from(name),
+            body,
+        }),
+        end_pos,
+    ))
+}
+
+fn check_block_depth(depth: usize, block_pos: usize) -> Result<(), ParseError> {
+    if depth >= MAX_BLOCK_DEPTH {
+        return Err(ParseError {
+            kind: ParseErrorKind::NestingTooDeep,
+            pos: block_pos,
+        });
+    }
+
+    Ok(())
+}
+
+fn parse_block_body(
+    tokens: &[Token],
+    start: usize,
+    block_pos: usize,
+    depth: usize,
+) -> Result<(Program, usize), ParseError> {
+    let (body, pos) = parse_program(tokens, start, StopMode::Block, depth)?;
 
     if keyword_at(tokens, pos) == Some("end") {
-        Ok((
-            Statement::If(IfStmt {
-                branches,
-                else_body,
-            }),
-            pos + 1,
-        ))
+        Ok((body, pos + 1))
     } else {
-        Err(unclosed_block_error(tokens, pos, if_pos))
+        Err(unclosed_block_error(tokens, pos, block_pos))
     }
 }
 
@@ -235,8 +331,27 @@ fn keyword_at(tokens: &[Token], pos: usize) -> Option<&str> {
     Some(word.as_str())
 }
 
+fn is_keyword(word: &str) -> bool {
+    matches!(word, "if" | "else" | "for" | "while" | "function" | "end")
+}
+
 fn is_reserved_keyword(tokens: &[Token], pos: usize) -> bool {
-    matches!(keyword_at(tokens, pos), Some("if" | "else" | "end"))
+    keyword_at(tokens, pos).is_some_and(is_keyword)
+}
+
+fn is_valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+
+    let Some(first) = chars.next() else {
+        return false;
+    };
+
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_valid_func_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !is_keyword(name) && !name.contains(['/', '\\'])
 }
 
 fn is_word_part_token(kind: &TokenKind) -> bool {
@@ -780,6 +895,23 @@ mod tests {
                 ParseErrorKind::UnexpectedToken,
                 22,
             ),
+            ("for", ParseErrorKind::UnexpectedToken, 3),
+            ("for 1bad in a; end", ParseErrorKind::UnexpectedToken, 4),
+            ("for x a b; end", ParseErrorKind::UnexpectedToken, 6),
+            ("for x in a | b; end", ParseErrorKind::UnexpectedToken, 11),
+            ("for x in a; echo $x", ParseErrorKind::UnexpectedEnd, 0),
+            ("while", ParseErrorKind::UnexpectedToken, 5),
+            ("while true; echo a", ParseErrorKind::UnexpectedEnd, 0),
+            ("function", ParseErrorKind::UnexpectedToken, 8),
+            ("function end; end", ParseErrorKind::UnexpectedToken, 9),
+            ("function -f; end", ParseErrorKind::UnexpectedToken, 9),
+            ("function a/b; end", ParseErrorKind::UnexpectedToken, 9),
+            (
+                "function greet extra; end",
+                ParseErrorKind::UnexpectedToken,
+                15,
+            ),
+            ("function greet; echo hi", ParseErrorKind::UnexpectedEnd, 0),
         ];
 
         for (input, kind, pos) in cases {
@@ -839,11 +971,55 @@ mod tests {
     }
 
     #[test]
+    fn parses_for_while_and_function_blocks() {
+        let for_prog = parse("for item in $list 'a b' end\n  echo $item\nend").expect("for loop");
+
+        match &for_prog.statements[0] {
+            Statement::For(stmt) => {
+                assert_eq!(stmt.var, "item");
+                assert_eq!(stmt.items.len(), 3);
+                assert_eq!(stmt.body.statements.len(), 1);
+            }
+            other => panic!("expected for statement, got {other:?}"),
+        }
+
+        let empty_for = parse("for x in; end").expect("empty for items");
+        assert!(matches!(
+            &empty_for.statements[0],
+            Statement::For(ForStmt { var, items, body })
+                if var == "x" && items.is_empty() && body.statements.is_empty()
+        ));
+
+        let while_prog =
+            parse("while test -f lock && test -r lock\n  sleep 1\nend").expect("while");
+
+        match &while_prog.statements[0] {
+            Statement::While(stmt) => {
+                assert_eq!(stmt.condition.rest.len(), 1);
+                assert_eq!(stmt.body.statements.len(), 1);
+            }
+            other => panic!("expected while statement, got {other:?}"),
+        }
+
+        let fn_prog = parse("function my-greet\n  echo $argv\nend; echo for while function in")
+            .expect("function");
+        assert_eq!(fn_prog.statements.len(), 2);
+
+        match &fn_prog.statements[0] {
+            Statement::Function(def) => {
+                assert_eq!(def.name, "my-greet");
+                assert_eq!(def.body.statements.len(), 1);
+            }
+            other => panic!("expected function statement, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn never_panics_on_messy_inputs() {
         let alphabet = [
             "a", " ", "\t", "\n", "\r\n", "'", "\"", "\\", "\\\n", "$", "${", "}", "$(", "(", ")",
             "|", "||", "&&", ";", "#", "<", ">", ">>", "2>", "2>>", "2>&1", "2>&10", "&>", "&>>",
-            "if", "else", "end", "é", "🚀", "\0",
+            "if", "else", "for", "in", "while", "function", "end", "é", "🚀", "\0",
         ];
         let mut seed: u64 = 0x1234_5678_9abc_def0;
 
@@ -901,6 +1077,13 @@ mod tests {
             "if test -f a\n  echo ok\nelse",
             "if test -f a\n  echo ok\nelse if test -d a",
             "if true; echo end",
+            "for x in a b",
+            "for x in",
+            "for x in a b\n  echo $x",
+            "while true",
+            "while true\n  echo hi",
+            "function greet",
+            "function greet\n  echo hi",
         ];
 
         for input in incomplete {
@@ -920,8 +1103,15 @@ mod tests {
             "echo $(ls |)",
             "if",
             "if;",
+            "for",
+            "for x",
+            "while",
+            "function",
             "end",
             "if true; echo ok; end",
+            "for x in a; echo $x; end",
+            "while true; echo ok; end",
+            "function greet; echo hi; end",
             "echo $(if true; echo a)",
         ];
 
