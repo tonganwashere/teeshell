@@ -52,6 +52,8 @@ pub struct CompletionContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateKind {
     Builtin,
+    Function,
+    Alias,
     Command,
     Directory,
     File,

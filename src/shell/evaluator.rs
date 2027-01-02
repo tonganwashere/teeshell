@@ -132,11 +132,23 @@ impl Shell {
     }
 
     pub fn snapshot(&self) -> ShellSnapshot {
+        let mut function_names: Vec<String> = self.functions.keys().cloned().collect();
+        function_names.sort();
+
+        let mut aliases: Vec<(String, String)> = self
+            .aliases
+            .iter()
+            .map(|(name, def)| (name.clone(), def.raw.clone()))
+            .collect();
+        aliases.sort_by(|a, b| a.0.cmp(&b.0));
+
         ShellSnapshot {
             cwd: self.cwd.clone(),
             path: self.vars.path_value(),
             home: self.vars.home_dir(),
             var_names: self.vars.names(),
+            function_names,
+            aliases,
         }
     }
 

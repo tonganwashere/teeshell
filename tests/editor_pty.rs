@@ -388,3 +388,44 @@ fn completes_paths_variables_cycles_menu_and_cancels_with_ctrl_c() {
         "expected green ANSI escape for valid external commands"
     );
 }
+
+#[test]
+fn edits_multiline_blocks_and_completes_function_and_alias() {
+    let dir = TempDir::new("blocks_pty");
+    let mut pty = PtySession::spawn(&dir.0, &dir.0.join("cfg"), &dir.0.join("data"));
+
+    let pos = pty.wait_for("teesh> ", 0);
+    pty.send(b"function greet_user\r");
+    let pos = pty.wait_for("... ", pos);
+    pty.send(b"printf 'HI:%s\\n' $argv[1]\r");
+    let pos = pty.wait_for("... ", pos);
+    pty.send(b"end\r");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"alias hi_alias 'greet_user from_alias'\r");
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"greet_u\tWorld\r");
+    let pos = pty.wait_for("HI:World", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"hi_al\t\r");
+    let pos = pty.wait_for("HI:from_alias", pos);
+    let pos = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"if test 1 -eq 1\r");
+    let pos = pty.wait_for("... ", pos);
+    pty.send(b"printf 'IF:OK\\n'\r");
+    let pos = pty.wait_for("... ", pos);
+    pty.send(b"end\r");
+    let pos = pty.wait_for("IF:OK", pos);
+    let _ = pty.wait_for("teesh> ", pos);
+
+    pty.send(b"\x04");
+    let (code, out) = pty.finish();
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\x1b[1;34m"),
+        "expected bold blue ANSI escape for block keywords"
+    );
+}

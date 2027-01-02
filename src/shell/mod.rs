@@ -12,6 +12,18 @@ pub struct ShellSnapshot {
     pub path: Option<String>,
     pub home: Option<String>,
     pub var_names: Vec<String>,
+    pub function_names: Vec<String>,
+    pub aliases: Vec<(String, String)>,
+}
+
+impl ShellSnapshot {
+    pub fn has_function(&self, name: &str) -> bool {
+        self.function_names.iter().any(|item| item == name)
+    }
+
+    pub fn has_alias(&self, name: &str) -> bool {
+        self.aliases.iter().any(|(item, _)| item == name)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -91,13 +103,20 @@ mod tests {
             assert_eq!(snap.var_names, vec!["HOME", "PATH", "status"]);
         });
 
-        let program = parse("set project teesh; unset HOME").expect("parse");
+        let program =
+            parse("set project teesh; unset HOME\nfunction greet\n  true\nend\nalias ll 'ls -la'")
+                .expect("parse");
         shell.eval_program(&program);
         shared.update(shell.snapshot());
 
         reader.with(|snap| {
             assert_eq!(snap.home, None);
             assert_eq!(snap.var_names, vec!["PATH", "project", "status"]);
+            assert_eq!(snap.function_names, vec!["greet"]);
+            assert_eq!(
+                snap.aliases,
+                vec![(String::from("ll"), String::from("ls -la"))]
+            );
         });
     }
 }

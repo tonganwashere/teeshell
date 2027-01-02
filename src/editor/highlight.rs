@@ -13,6 +13,7 @@ const MAX_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct HighlightPalette {
+    keyword: Style,
     command_builtin: Style,
     command_valid: Style,
     command_invalid: Style,
@@ -30,6 +31,7 @@ struct HighlightPalette {
 impl Default for HighlightPalette {
     fn default() -> HighlightPalette {
         HighlightPalette {
+            keyword: Color::Blue.bold(),
             command_builtin: Color::Green.bold(),
             command_valid: Color::Green.normal(),
             command_invalid: Color::Red.normal(),
@@ -44,6 +46,14 @@ impl Default for HighlightPalette {
             error: Color::Red.underline(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdPos {
+    Command,
+    ForVar,
+    ForIn,
+    Arg,
 }
 
 #[derive(Default)]
@@ -70,6 +80,10 @@ impl TeeHighlighter {
     fn command_style(&self, name: &str, version: u64, snap: &ShellSnapshot) -> Style {
         if is_builtin(name) {
             return self.palette.command_builtin;
+        }
+
+        if snap.has_function(name) || snap.has_alias(name) {
+            return self.palette.command_valid;
         }
 
         if self.is_valid_external(name, version, snap) {
@@ -126,10 +140,11 @@ impl Highlighter for TeeHighlighter {
         let lexed = lex_lossy(line);
         let mut styled = StyledText::new();
         let mut pos = 0;
-        let mut expect_cmd = true;
+        let mut cmd_pos = CmdPos::Command;
+        let mut next_cmd_pos: Option<CmdPos> = None;
         let mut expect_redirect = false;
         let mut in_word = false;
-        let mut subst_stack: Vec<(bool, bool, bool)> = Vec::new();
+        let mut subst_stack: Vec<(CmdPos, Option<CmdPos>, bool, bool)> = Vec::new();
 
         self.state.with_version(|version, snap| {
             for (idx, token) in lexed.tokens.iter().enumerate() {
@@ -139,7 +154,12 @@ impl Highlighter for TeeHighlighter {
 
                 let style = match &token.kind {
                     TokenKind::Space | TokenKind::Comment => {
-                        finish_word(&mut in_word, &mut expect_cmd, &mut expect_redirect);
+                        finish_word(
+                            &mut in_word,
+                            &mut cmd_pos,
+                            &mut next_cmd_pos,
+                            &mut expect_redirect,
+                        );
 
                         if token.kind == TokenKind::Comment {
                             self.palette.comment
@@ -152,7 +172,8 @@ impl Highlighter for TeeHighlighter {
                     | TokenKind::Or
                     | TokenKind::Semi
                     | TokenKind::Newline => {
-                        expect_cmd = true;
+                        cmd_pos = CmdPos::Command;
+                        next_cmd_pos = None;
                         expect_redirect = false;
                         in_word = false;
 
@@ -163,7 +184,12 @@ impl Highlighter for TeeHighlighter {
                         }
                     }
                     TokenKind::Redirect(kind) => {
-                        finish_word(&mut in_word, &mut expect_cmd, &mut expect_redirect);
+                        finish_word(
+                            &mut in_word,
+                            &mut cmd_pos,
+                            &mut next_cmd_pos,
+                            &mut expect_redirect,
+                        );
 
                         if *kind != RedirectKind::ErrToOut {
                             expect_redirect = true;
@@ -173,15 +199,17 @@ impl Highlighter for TeeHighlighter {
                     }
                     TokenKind::SubstStart => {
                         in_word = true;
-                        subst_stack.push((expect_cmd, expect_redirect, in_word));
-                        expect_cmd = true;
+                        subst_stack.push((cmd_pos, next_cmd_pos, expect_redirect, in_word));
+                        cmd_pos = CmdPos::Command;
+                        next_cmd_pos = None;
                         expect_redirect = false;
                         in_word = false;
                         self.palette.subst
                     }
                     TokenKind::SubstEnd => {
-                        if let Some((cmd, redir, word)) = subst_stack.pop() {
-                            expect_cmd = cmd;
+                        if let Some((saved_pos, saved_next, redir, word)) = subst_stack.pop() {
+                            cmd_pos = saved_pos;
+                            next_cmd_pos = saved_next;
                             expect_redirect = redir;
                             in_word = word;
                         }
@@ -189,12 +217,49 @@ impl Highlighter for TeeHighlighter {
                         self.palette.subst
                     }
                     TokenKind::Word(name) => {
-                        let style = if !in_word
-                            && expect_cmd
+                        let standalone = !in_word
                             && !expect_redirect
-                            && is_standalone_word(&lexed.tokens, idx, lexed.error.as_ref())
+                            && is_standalone_word(&lexed.tokens, idx, lexed.error.as_ref());
+                        let unescaped = token.end - token.start == name.len();
+
+                        let style = if standalone && cmd_pos == CmdPos::Command {
+                            if unescaped {
+                                match name.as_str() {
+                                    "if" | "else" | "while" => {
+                                        next_cmd_pos = Some(CmdPos::Command);
+                                        self.palette.keyword
+                                    }
+                                    "for" => {
+                                        next_cmd_pos = Some(CmdPos::ForVar);
+                                        self.palette.keyword
+                                    }
+                                    "function" | "end" => {
+                                        next_cmd_pos = Some(CmdPos::Arg);
+                                        self.palette.keyword
+                                    }
+                                    "not" => {
+                                        next_cmd_pos = Some(CmdPos::Command);
+                                        self.palette.command_builtin
+                                    }
+                                    _ => {
+                                        next_cmd_pos = Some(CmdPos::Arg);
+                                        self.command_style(name, version, snap)
+                                    }
+                                }
+                            } else {
+                                next_cmd_pos = Some(CmdPos::Arg);
+                                self.command_style(name, version, snap)
+                            }
+                        } else if standalone && cmd_pos == CmdPos::ForVar {
+                            next_cmd_pos = Some(CmdPos::ForIn);
+                            self.palette.argument
+                        } else if standalone
+                            && cmd_pos == CmdPos::ForIn
+                            && unescaped
+                            && name == "in"
                         {
-                            self.command_style(name, version, snap)
+                            next_cmd_pos = Some(CmdPos::Arg);
+                            self.palette.keyword
                         } else if !in_word
                             && !expect_redirect
                             && name.starts_with('-')
@@ -246,15 +311,25 @@ impl Highlighter for TeeHighlighter {
     }
 }
 
-fn finish_word(in_word: &mut bool, expect_cmd: &mut bool, expect_redirect: &mut bool) {
+fn finish_word(
+    in_word: &mut bool,
+    cmd_pos: &mut CmdPos,
+    next_cmd_pos: &mut Option<CmdPos>,
+    expect_redirect: &mut bool,
+) {
     if !*in_word {
         return;
     }
 
     if *expect_redirect {
         *expect_redirect = false;
-    } else if *expect_cmd {
-        *expect_cmd = false;
+    } else if let Some(next) = next_cmd_pos.take() {
+        *cmd_pos = next;
+    } else {
+        *cmd_pos = match *cmd_pos {
+            CmdPos::ForVar => CmdPos::ForIn,
+            CmdPos::Command | CmdPos::ForIn | CmdPos::Arg => CmdPos::Arg,
+        };
     }
 
     *in_word = false;
@@ -378,8 +453,7 @@ mod tests {
         let state = SharedSnapshot::new(ShellSnapshot {
             cwd: dir.0.clone(),
             path: Some(dir.0.to_string_lossy().into_owned()),
-            home: None,
-            var_names: Vec::new(),
+            ..ShellSnapshot::default()
         });
         let hl = TeeHighlighter::new(state);
         let p = HighlightPalette::default();
@@ -408,8 +482,7 @@ mod tests {
         let state = SharedSnapshot::new(ShellSnapshot {
             cwd: dir.0.clone(),
             path: Some(dir.0.to_string_lossy().into_owned()),
-            home: None,
-            var_names: Vec::new(),
+            ..ShellSnapshot::default()
         });
         let hl = TeeHighlighter::new(state);
         let p = HighlightPalette::default();
@@ -453,8 +526,7 @@ mod tests {
         let state = SharedSnapshot::new(ShellSnapshot {
             cwd: dir.0.clone(),
             path: Some(dir.0.to_string_lossy().into_owned()),
-            home: None,
-            var_names: Vec::new(),
+            ..ShellSnapshot::default()
         });
         let hl = TeeHighlighter::new(state.clone());
         let p = HighlightPalette::default();
@@ -466,11 +538,36 @@ mod tests {
         state.update(ShellSnapshot {
             cwd: dir.0.clone(),
             path: Some(dir.0.to_string_lossy().into_owned()),
-            home: None,
-            var_names: Vec::new(),
+            ..ShellSnapshot::default()
         });
 
         let after = hl.highlight("later_tool", 0);
         assert_eq!(style_of(&after, "later_tool"), Some(p.command_valid));
+    }
+
+    #[test]
+    fn highlights_keywords_functions_and_aliases() {
+        let state = SharedSnapshot::new(ShellSnapshot {
+            function_names: vec![String::from("greet")],
+            aliases: vec![(String::from("ll"), String::from("ls -la"))],
+            ..ShellSnapshot::default()
+        });
+        let hl = TeeHighlighter::new(state);
+        let p = HighlightPalette::default();
+
+        let block = "if not test -f a\n  greet end\nelse if ll\n  for item in x y\n    set v $item\n  end\nend";
+        let styled = hl.highlight(block, block.len());
+
+        assert_eq!(plain_text(&styled), block);
+        assert_eq!(style_of(&styled, "if"), Some(p.keyword));
+        assert_eq!(style_of(&styled, "not"), Some(p.command_builtin));
+        assert_eq!(style_of(&styled, "test"), Some(p.command_builtin));
+        assert_eq!(style_of(&styled, "greet"), Some(p.command_valid));
+        assert_eq!(style_of(&styled, " end\n"), Some(p.argument));
+        assert_eq!(style_of(&styled, "else"), Some(p.keyword));
+        assert_eq!(style_of(&styled, "ll"), Some(p.command_valid));
+        assert_eq!(style_of(&styled, "for"), Some(p.keyword));
+        assert_eq!(style_of(&styled, "item"), Some(p.argument));
+        assert_eq!(style_of(&styled, "in"), Some(p.keyword));
     }
 }

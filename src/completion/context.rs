@@ -25,7 +25,9 @@ impl CmdFrame {
         if self.expect_redirect {
             self.expect_redirect = false;
         } else if self.command.is_none() {
-            self.command = Some(word.text);
+            if !matches!(word.text.as_str(), "if" | "else" | "while" | "not") {
+                self.command = Some(word.text);
+            }
         } else {
             self.args.push(word.text);
         }
@@ -341,6 +343,29 @@ mod tests {
                 prefix: String::from("gr"),
                 quote: QuoteState::None,
                 kind: CompletionKind::Command,
+            })
+        );
+
+        assert_eq!(
+            ctx("if not te"),
+            Some(CompletionContext {
+                span: TextSpan::new(7, 9),
+                prefix: String::from("te"),
+                quote: QuoteState::None,
+                kind: CompletionKind::Command,
+            })
+        );
+
+        assert_eq!(
+            ctx("if test -"),
+            Some(CompletionContext {
+                span: TextSpan::new(8, 9),
+                prefix: String::from("-"),
+                quote: QuoteState::None,
+                kind: CompletionKind::Argument {
+                    command: String::from("test"),
+                    args_before: Vec::new(),
+                },
             })
         );
 

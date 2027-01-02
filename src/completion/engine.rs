@@ -164,8 +164,8 @@ mod tests {
         let mut snap = ShellSnapshot {
             cwd: dir.0.clone(),
             path: Some(bin1.to_string_lossy().into_owned()),
-            home: None,
             var_names: vec![String::from("HOME"), String::from("status")],
+            ..ShellSnapshot::default()
         };
 
         let mut engine = CompletionEngine::new();

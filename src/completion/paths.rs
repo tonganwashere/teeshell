@@ -316,9 +316,8 @@ mod tests {
         let ctx = analyze(line, line.len()).expect("context");
         let snap = ShellSnapshot {
             cwd: cwd.to_path_buf(),
-            path: None,
             home: home.map(|p| p.to_string_lossy().into_owned()),
-            var_names: Vec::new(),
+            ..ShellSnapshot::default()
         };
         let env = CompletionEnv {
             snapshot: &snap,

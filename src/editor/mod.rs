@@ -259,6 +259,7 @@ fn to_suggestion(ranked: RankedCandidate, span: Span) -> Suggestion {
 fn candidate_style(kind: CandidateKind) -> Option<Style> {
     match kind {
         CandidateKind::Builtin => Some(AnsiColor::Green.bold()),
+        CandidateKind::Function | CandidateKind::Alias => Some(AnsiColor::Green.normal()),
         CandidateKind::Directory => Some(AnsiColor::Blue.bold()),
         CandidateKind::Variable => Some(AnsiColor::Magenta.normal()),
         CandidateKind::Flag => Some(AnsiColor::Cyan.normal()),
